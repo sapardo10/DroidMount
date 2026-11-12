@@ -946,7 +946,7 @@ static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
     shell_escape_path(dev);
     adb_push(local_path_string, dev);
     adb_shell("sync");
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
 
     return 0;
@@ -1232,7 +1232,7 @@ static int adb_flush(const char *path, struct fuse_file_info *fi) {
     int flags = fi->flags;
     int fd = fi->fh;
     cout << "flag is: "<< flags <<"\n";
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     if (filePendingWrite[fd]) {
         invalidateParentListing(path);
         filePendingWrite[fd] = false;
@@ -1287,7 +1287,6 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
     SWALLOW(path, 0);
     string path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
 
     shell_escape_path(path_string);
 
@@ -1373,7 +1372,6 @@ static int adb_truncate(const char *path, off_t size) {
     string path_string;
     string local_path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
     local_path_string = tempDirPath;
     string_replacer(path_string,"/","-");
     local_path_string.append(path_string);
@@ -1400,7 +1398,7 @@ static int adb_truncate(const char *path, off_t size) {
 
     fileTruncated[path_string] = true;
 
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
 
     cout << "truncate[path=" << local_path_string << "][size=" << size << "]" << endl;
@@ -1444,7 +1442,7 @@ static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
     adb_push(local_path_string,dev_escaped);
     adb_shell("sync");
 
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
 
     return 0;
@@ -1455,7 +1453,6 @@ static int adb_mkdir(const char *path, mode_t mode) {
     string path_string;
     string local_path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
     local_path_string = tempDirPath;
     string_replacer(path_string,"/","-");
     local_path_string.append(path_string);
@@ -1471,7 +1468,7 @@ static int adb_mkdir(const char *path, mode_t mode) {
     command.append(dev_escaped);
     command.append("'");
     adb_shell(command);
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
     return 0;
 }
@@ -1524,7 +1521,6 @@ static int adb_rmdir(const char *path) {
     string path_string;
     string local_path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
     local_path_string = tempDirPath;
     string_replacer(path_string,"/","-");
     local_path_string.append(path_string);
@@ -1541,7 +1537,7 @@ static int adb_rmdir(const char *path) {
     command.append("'");
     adb_shell(command);
     if (adbfs_conf.rescan) adb_rescan_dir_removed(dev);
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
 
     //rmdir(local_path_string.c_str());
@@ -1554,7 +1550,6 @@ static int adb_unlink(const char *path) {
     string path_string;
     string local_path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
     local_path_string = tempDirPath;
     string_replacer(path_string,"/","-");
     local_path_string.append(path_string);
@@ -1571,7 +1566,7 @@ static int adb_unlink(const char *path) {
     command.append("'");
     adb_shell(command);
     if (adbfs_conf.rescan) adb_rescan_file(dev);
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
     unlink(local_path_string.c_str());
     return 0;

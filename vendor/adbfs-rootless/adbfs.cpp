@@ -1398,6 +1398,13 @@ static int adb_getxattr(const char *, const char *, char *, size_t, uint32_t) { 
 static int adb_listxattr(const char *, char *, size_t) { return 0; }
 static int adb_removexattr(const char *, const char *) { return 0; }
 
+/* Android storage has no real owner/mode/flags; accept these silently so Finder's
+   post-create SETATTR doesn't fail (ENOSYS) and abort the copy before any data is written. */
+static int adb_chmod(const char *, mode_t) { return 0; }
+static int adb_chown(const char *, uid_t, gid_t) { return 0; }
+static int adb_setts(const char *, const struct timespec *) { return 0; }
+static int adb_chflags(const char *, uint32_t) { return 0; }
+
 static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
     SWALLOW(path, 0);
     string path_string;
@@ -1649,6 +1656,12 @@ int main(int argc, char *argv[])
     adbfs_oper.utimens = adb_utimens;
     adbfs_oper.truncate = adb_truncate;
     adbfs_oper.mknod = adb_mknod;
+    adbfs_oper.chmod = adb_chmod;
+    adbfs_oper.chown = adb_chown;
+    adbfs_oper.setbkuptime = adb_setts;
+    adbfs_oper.setchgtime = adb_setts;
+    adbfs_oper.setcrtime = adb_setts;
+    adbfs_oper.chflags = adb_chflags;
     adbfs_oper.setxattr = adb_setxattr;
     adbfs_oper.getxattr = adb_getxattr;
     adbfs_oper.listxattr = adb_listxattr;

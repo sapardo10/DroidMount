@@ -1,1008 +1,1044 @@
 diff --git a/patches/adbfs-rootless-fuse-t.patch b/patches/adbfs-rootless-fuse-t.patch
-index d83752b..e69de29 100644
+index d72e21a..e69de29 100644
 --- a/patches/adbfs-rootless-fuse-t.patch
 +++ b/patches/adbfs-rootless-fuse-t.patch
-@@ -1,866 +0,0 @@
--diff --git a/adbfs.cpp b/adbfs.cpp
--index 018e535..2edaf54 100644
----- a/adbfs.cpp
--+++ b/adbfs.cpp
--@@ -83,6 +83,8 @@
-- #include <sys/statvfs.h>
-- #include <pwd.h>
-- #include <grp.h>
--+#include <mutex>
--+#include <memory>
-- 
-- void handler(int sig) {
--   void *array[10];
--@@ -126,21 +128,66 @@ map<int,bool> filePendingWrite;
-- map<string,bool> fileTruncated;
-- bool touch_gnu_mode = true;
-- 
--+// DroidMount (lazy-reads): per-open state for read-only opens.
--+// Finder/Quick Look open files in a folder just to preview them, so read-only
--+// opens no longer adb-pull the whole file up front (see adb_open). Instead we
--+// remember the remote size, fetch only the ranges actually read (adb_read),
--+// and "upgrade" to a one-shot full pull once the client clearly wants the
--+// content. Keyed by the fd we hand back in fi->fh.
--+struct ReadOnlyState {
--+    long long size;     // remote size in bytes (-1 = unknown)
--+    bool pulled;        // full content fetched locally; serve via pullFd
--+    long long ddBytes;  // bytes served via dd range reads so far
--+    int pullFd;         // fd for the pulled file (-1 = none). adb pull
--+                        // REPLACES the temp file (new inode), so the fd from
--+                        // adb_open goes stale and must be re-opened.
--+};
--+static map<int, ReadOnlyState> roState;
--+static std::mutex roStateLock;
--+
--+// One mutex per remote path, serializing adb_pull/push of the same file
--+// across concurrent FUSE threads (the libfuse 2 handler runs multithreaded).
--+static map<string, shared_ptr<mutex>> pullLocks;
--+static mutex pullLocksLock;
--+
--+static shared_ptr<mutex> pullMutexFor(const string& path) {
--+    lock_guard<mutex> g(pullLocksLock);
--+    map<string, shared_ptr<mutex>>::iterator it = pullLocks.find(path);
--+    if (it == pullLocks.end())
--+        it = pullLocks.insert(make_pair(path, shared_ptr<mutex>(new mutex()))).first;
--+    return it->second;
--+}
--+
-- /**
--    Custom options
--  */
-- 
-- struct adb_config {
--     bool rescan;
--+    char *rootdir;   // NULL => "/" (whole device)
-- };
-- 
-- static struct fuse_opt adb_opts[] = {
--     { "rescan", offsetof(struct adb_config, rescan), true },
--+    { "rootdir=%s", offsetof(struct adb_config, rootdir), -1 },
--     FUSE_OPT_END
-- };
-- 
-- static struct adb_config adbfs_conf;
-- 
--+// DroidMount: prefix for all device paths. FUSE paths are relative to the
--+// mountpoint; the daemon serves them from <devRoot><fusePath> on the phone.
--+// Defaults to "/" (upstream behavior: whole device). DroidMount.app mounts
--+// with rootdir=/sdcard so the volume is the phone's user storage directly —
--+// at startup a symlink root is resolved (on most phones /sdcard points at
--+// /storage/emulated/0), because `ls -ld` on a symlink looks like "no file".
--+static string devRoot = "/";
--+static string devPath(const string& fusePath) {
--+    if (devRoot == "/") return fusePath;
--+    if (fusePath == "/") return devRoot;
--+    return devRoot + fusePath;
--+}
--+
-- /**
--    Return the result of executing the given command string, using
--    exec_command, on the local host.
--@@ -237,6 +284,58 @@ void shell_escape_path(string &path)
--   string_replacer(path, "\"", "\\\"");
+@@ -1,1008 +0,0 @@
+-diff --git a/patches/adbfs-rootless-fuse-t.patch b/patches/adbfs-rootless-fuse-t.patch
+-index d83752b..e69de29 100644
+---- a/patches/adbfs-rootless-fuse-t.patch
+-+++ b/patches/adbfs-rootless-fuse-t.patch
+-@@ -1,866 +0,0 @@
+--diff --git a/adbfs.cpp b/adbfs.cpp
+--index 018e535..2edaf54 100644
+----- a/adbfs.cpp
+--+++ b/adbfs.cpp
+--@@ -83,6 +83,8 @@
+-- #include <sys/statvfs.h>
+-- #include <pwd.h>
+-- #include <grp.h>
+--+#include <mutex>
+--+#include <memory>
+-- 
+-- void handler(int sig) {
+--   void *array[10];
+--@@ -126,21 +128,66 @@ map<int,bool> filePendingWrite;
+-- map<string,bool> fileTruncated;
+-- bool touch_gnu_mode = true;
+-- 
+--+// DroidMount (lazy-reads): per-open state for read-only opens.
+--+// Finder/Quick Look open files in a folder just to preview them, so read-only
+--+// opens no longer adb-pull the whole file up front (see adb_open). Instead we
+--+// remember the remote size, fetch only the ranges actually read (adb_read),
+--+// and "upgrade" to a one-shot full pull once the client clearly wants the
+--+// content. Keyed by the fd we hand back in fi->fh.
+--+struct ReadOnlyState {
+--+    long long size;     // remote size in bytes (-1 = unknown)
+--+    bool pulled;        // full content fetched locally; serve via pullFd
+--+    long long ddBytes;  // bytes served via dd range reads so far
+--+    int pullFd;         // fd for the pulled file (-1 = none). adb pull
+--+                        // REPLACES the temp file (new inode), so the fd from
+--+                        // adb_open goes stale and must be re-opened.
+--+};
+--+static map<int, ReadOnlyState> roState;
+--+static std::mutex roStateLock;
+--+
+--+// One mutex per remote path, serializing adb_pull/push of the same file
+--+// across concurrent FUSE threads (the libfuse 2 handler runs multithreaded).
+--+static map<string, shared_ptr<mutex>> pullLocks;
+--+static mutex pullLocksLock;
+--+
+--+static shared_ptr<mutex> pullMutexFor(const string& path) {
+--+    lock_guard<mutex> g(pullLocksLock);
+--+    map<string, shared_ptr<mutex>>::iterator it = pullLocks.find(path);
+--+    if (it == pullLocks.end())
+--+        it = pullLocks.insert(make_pair(path, shared_ptr<mutex>(new mutex()))).first;
+--+    return it->second;
+--+}
+--+
+-- /**
+--    Custom options
+--  */
+-- 
+-- struct adb_config {
+--     bool rescan;
+--+    char *rootdir;   // NULL => "/" (whole device)
+-- };
+-- 
+-- static struct fuse_opt adb_opts[] = {
+--     { "rescan", offsetof(struct adb_config, rescan), true },
+--+    { "rootdir=%s", offsetof(struct adb_config, rootdir), -1 },
+--     FUSE_OPT_END
+-- };
+-- 
+-- static struct adb_config adbfs_conf;
+-- 
+--+// DroidMount: prefix for all device paths. FUSE paths are relative to the
+--+// mountpoint; the daemon serves them from <devRoot><fusePath> on the phone.
+--+// Defaults to "/" (upstream behavior: whole device). DroidMount.app mounts
+--+// with rootdir=/sdcard so the volume is the phone's user storage directly —
+--+// at startup a symlink root is resolved (on most phones /sdcard points at
+--+// /storage/emulated/0), because `ls -ld` on a symlink looks like "no file".
+--+static string devRoot = "/";
+--+static string devPath(const string& fusePath) {
+--+    if (devRoot == "/") return fusePath;
+--+    if (fusePath == "/") return devRoot;
+--+    return devRoot + fusePath;
+--+}
+--+
+-- /**
+--    Return the result of executing the given command string, using
+--    exec_command, on the local host.
+--@@ -237,6 +284,58 @@ void shell_escape_path(string &path)
+--   string_replacer(path, "\"", "\\\"");
+-- }
+-- 
+--+// DroidMount (fast browsing): short-TTL cache of `ls -la` directory listings,
+--+// keyed like fileData (escaped FUSE path). Finder re-lists a directory on
+--+// focus changes, refreshes and back-navigation; serving those from a 2 s
+--+// cache makes navigation instant while bounding staleness for changes made
+--+// outside the mount (camera, media scanner, bulk transfers that bypass the
+--+// mount). Mutations through the mount invalidate the affected parent
+--+// immediately (invalidateParentListing).
+--+static const time_t DIR_LISTING_TTL = 2;
+--+struct DirListing {
+--+    vector<string> lines;
+--+    time_t at;
+--+};
+--+static map<string, DirListing> dirListings;
+--+static mutex dirListingsLock;
+--+
+--+static bool dirListingGet(const string& key, vector<string>& lines) {
+--+    lock_guard<mutex> g(dirListingsLock);
+--+    map<string, DirListing>::iterator it = dirListings.find(key);
+--+    if (it == dirListings.end()) return false;
+--+    if (time(NULL) - it->second.at >= DIR_LISTING_TTL) {
+--+        dirListings.erase(it);
+--+        return false;
+--+    }
+--+    lines = it->second.lines;
+--+    return true;
+--+}
+--+
+--+static void dirListingPut(const string& key, const vector<string>& lines) {
+--+    lock_guard<mutex> g(dirListingsLock);
+--+    DirListing e;
+--+    e.lines = lines;
+--+    e.at = time(NULL);
+--+    dirListings[key] = e;
+--+}
+--+
+--+// DroidMount (fast browsing): drop the cached listing of the PARENT of a FUSE
+--+// path so the next readdir re-fetches from the device after a mutation.
+--+// (The mutated entry's own fileData stat is handled by invalidateCache.)
+--+static void invalidateParentListing(const string& path) {
+--+    string parent;
+--+    if (path.empty() || path == "/") {
+--+        parent = "/";
+--+    } else {
+--+        size_t slash = path.find_last_of('/');
+--+        parent = (slash == 0) ? "/" : path.substr(0, slash);
+--+    }
+--+    string key = parent;
+--+    shell_escape_path(key);
+--+    lock_guard<mutex> g(dirListingsLock);
+--+    dirListings.erase(key);
+--+}
+--+
+-- /**
+--    Make a secure temporary directory for each mounted filesystem. Use with
+--    ANDROID_SERIAL environment variable to mount multiple phones at once.
+--@@ -310,9 +409,10 @@ queue<string> adb_push(const string& local_source,
+-- {
+--     string cmd;
+--     adb_push_pull_cmd(cmd, true, local_source, remote_destination);
+---    queue<string> res = exec_command(cmd);
+---    invalidateCache(remote_destination);
+---    return res;
+--+    // Note: no invalidateCache here — cache keys are FUSE paths (relative to
+--+    // the mountpoint), while remote_destination is the full device path.
+--+    // Callers invalidate the cache themselves.
+--+    return exec_command(cmd);
+-- }
+-- 
+-- /**
+--@@ -424,14 +524,16 @@ static int adb_getattr(const char *path, struct stat *stbuf)
+--     queue<string> output;
+--     string path_string;
+--     path_string.assign(path);
+---    shell_escape_path(path_string);
+--+    shell_escape_path(path_string);   // cache key: FUSE path
+--+    string dev = devPath(path);
+--+    shell_escape_path(dev);           // device command: full device path
+--     // TODO /caching?
+--     //
+--     vector<string> output_chunk;
+--     if (fileData.find(path_string) ==  fileData.end()
+-- 	|| fileData[path_string].timestamp + 30 < time(NULL)) {
+--         string command = "ls -l -a -d '";
+---        command.append(path_string);
+--+        command.append(dev);
+--         command.append("'");
+--         output = adb_shell(command, true);
+--         if (output.empty()) return -EAGAIN; /* no phone */
+--@@ -594,55 +696,69 @@ static int adb_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
+--     local_path_string.append(path_string);
+--     path_string.assign(path);
+-- 
+---    shell_escape_path(path_string);
+---
+---    queue<string> output;
+---    string command = "ls -l -a '";
+---    command.append(path_string);
+---    command.append("'");
+---    output = adb_shell(command);
+--+    shell_escape_path(path_string);   // cache key: FUSE path
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);   // device command: full device path
+--+
+--+    // DroidMount: re-listings within the TTL come from cache (see the
+--+    // DIR_LISTING_TTL block above). An empty reply means the phone is gone —
+--+    // don't cache that, or files would vanish from the listing for 2 s.
+--+    vector<string> lines;
+--+    if (!dirListingGet(path_string, lines)) {
+--+        string command = "ls -l -a '";
+--+        command.append(dev_escaped);
+--+        command.append("'");
+--+        queue<string> output = adb_shell(command);
+--+        if (!output.empty()) {
+--+            while (!output.empty()) {
+--+                lines.push_back(output.front());
+--+                output.pop();
+--+            }
+--+            dirListingPut(path_string, lines);
+--+        }
+--+    }
+-- 
+--     /* cannot tell between "no phone" and "empty directory" */
+---    cout << "found files: " << output.size() << endl;
+---    while (output.size() > 0) {
+--+    cout << "found files: " << lines.size() << endl;
+--+    for (size_t li = 0; li < lines.size(); ++li) {
+--         // skip lines too short to process (should not happen)
+---        if (output.front().length() >= 3) {
+--+        if (lines[li].length() >= 3) {
+--             // we can get e.g. "permission denied" during listing, need to check every line separately
+---            if (!is_valid_ls_output(output.front())) {
+--+            if (!is_valid_ls_output(lines[li])) {
+--                 // error format: "lstat '//efs' failed: Permission denied"
+--                 if (
+---                     output.front().length() > sizeof(PERMISSION_ERR_MSG) &&
+---                     (!output.front().compare(output.front().length() - sizeof(PERMISSION_ERR_MSG) + 1,
+---                                            sizeof(PERMISSION_ERR_MSG) - 1, PERMISSION_ERR_MSG))) {
+---                    size_t nameStart = output.front().rfind("/") + 1;
+---                    const string& fname_l = output.front().substr(nameStart, output.front().find("' ") - nameStart);
+--+                     lines[li].length() > sizeof(PERMISSION_ERR_MSG) &&
+--+                     (!lines[li].compare(lines[li].length() - sizeof(PERMISSION_ERR_MSG) + 1,
+--+                                        sizeof(PERMISSION_ERR_MSG) - 1, PERMISSION_ERR_MSG))) {
+--+                    size_t nameStart = lines[li].rfind("/") + 1;
+--+                    const string& fname_l = lines[li].substr(nameStart, lines[li].find("' ") - nameStart);
+--                     cout << "Adding file:" << fname_l << ":" << endl;
+--                     filler(buf, fname_l.c_str(), NULL, 0);
+--                     const string& path_string_c = path_string
+--                         + (path_string == "/" ? "" : "/") + fname_l;
+-- 
+---                    cout << "caching " << path_string_c << " = " << output.front() <<  endl;
+--+                    cout << "caching " << path_string_c << " = " << lines[li] <<  endl;
+--                     fileData[path_string_c].statOutput.erase();
+--                     fileData[path_string_c].timestamp = time(NULL);
+--                     cout << "cached " << endl;
+--                 }
+--             } else {
+--                 // Start of filename = `ls -la` time separator + 4
+---                size_t nameStart = output.front().find_first_of(":") + 4;
+---                const string& fname_l = output.front().substr(nameStart);
+--+                size_t nameStart = lines[li].find_first_of(":") + 4;
+--+                const string& fname_l = lines[li].substr(nameStart);
+--                 const string fname_n = fname_l.substr(0, fname_l.find(" -> "));
+--                 cout << "Adding file:" << fname_n <<":" << endl;
+--                 filler(buf, fname_n.c_str(), NULL, 0);
+--                 const string path_string_c = path_string
+--                     + (path_string == "/" ? "" : "/") + fname_n;
+-- 
+---                cout << "caching " << path_string_c << " = " << output.front() <<  endl;
+---                fileData[path_string_c].statOutput = output.front();
+--+                cout << "caching " << path_string_c << " = " << lines[li] <<  endl;
+--+                fileData[path_string_c].statOutput = lines[li];
+--                 fileData[path_string_c].timestamp = time(NULL);
+--                 cout << "cached " << endl;
+--             }
+--         }
+---        output.pop();
+--     }
+--     cout << "done with found files" << endl;
+-- 
+--@@ -658,6 +774,41 @@ static bool str_all_digits(const string& s) {
+--     return true;
+-- }
+-- 
+--+// DroidMount (lazy-reads): read the size field out of an `ls -l -a -d` line.
+--+// Layout: mode nlink owner group size date time name, but when the nlink
+--+// column is 0 the owner/group pair shifts left (mirrors adb_getattr's
+--+// uid_offset, which indexes the size as uid_offset + 3).
+--+static long long parse_ls_size(const string& line) {
+--+    if (!is_valid_ls_output(line)) return -1;
+--+    vector<string> t = make_array(line);
+--+    int uid_offset = 0;
+--+    if (t.size() >= 2 && str_all_digits(t[1]) && atoi(t[1].c_str()) > 0)
+--+        uid_offset = 1;
+--+    size_t sizeIdx = (size_t)(3 + uid_offset);
+--+    if (t.size() < sizeIdx + 1) return -1;
+--+    if (!str_all_digits(t[sizeIdx])) return -1;
+--+    return atoll(t[sizeIdx].c_str());
+--+}
+--+
+--+static bool parse_ls_is_dir(const string& line) {
+--+    return is_valid_ls_output(line) && line[0] == 'd';
+--+}
+--+
+--+// DroidMount (lazy-reads) strategy thresholds.
+--+//
+--+// Files at or under FULL_PULL_MAX are pulled in full on first read: one adb
+--+// call, then every subsequent read is a fast local pread. Above it we stay
+--+// on dd range reads (cheap peeks: thumbnails / Quick Look of a big video)
+--+// unless the client shows it really wants the content:
+--+//   - a single read request of >= LARGE_READ (consumers read in big chunks), or
+--+//   - cumulative dd bytes >= PULL_UPGRADE_AT (file must be <= PULL_UPGRADE_MAX).
+--+static const long long FULL_PULL_MAX    = 32LL * 1024 * 1024;
+--+static const long long LARGE_READ       = 128LL * 1024;
+--+static const long long PULL_UPGRADE_MAX = 256LL * 1024 * 1024;
+--+static const long long PULL_UPGRADE_AT  = 8LL * 1024 * 1024;
+--+// Bound a single dd fetch so a huge read request can't blow up the buffer.
+--+static const size_t   MAX_DD_FETCH      = 8 * 1024 * 1024;
+--+
+-- /*
+--    adbFS implementation of fuse_operations.statfs.
+-- 
+--@@ -670,10 +821,25 @@ static bool str_all_digits(const string& s) {
+--    Filesystem 1K-blocks Used Available [Use%] Mounted-on, so the numeric tokens are
+--    [total, used, available]; df -k blocks are 1 KiB.
+--  */
+--+static struct statvfs statfs_cached;
+--+static time_t statfs_cached_at = 0;
+--+static bool statfs_cached_valid = false;
+--+static mutex statfs_lock;
+--+
+-- static int adb_statfs(const char *path, struct statvfs *stbuf) {
+--     (void)path;   // always report /sdcard, regardless of which path was queried
+--     memset(stbuf, 0, sizeof(struct statvfs));
+-- 
+--+    // DroidMount: Finder/NFS probe free space often; `df` is one adb spawn,
+--+    // so serve a short-TTL cache instead of hitting the device every call.
+--+    {
+--+        lock_guard<mutex> g(statfs_lock);
+--+        if (statfs_cached_valid && time(NULL) - statfs_cached_at < 5) {
+--+            *stbuf = statfs_cached;
+--+            return 0;
+--+        }
+--+    }
+--+
+--     queue<string> output = adb_shell("df -k /sdcard");
+-- 
+--     unsigned long long total_k = 0, avail_k = 0;
+--@@ -701,6 +867,13 @@ static int adb_statfs(const char *path, struct statvfs *stbuf) {
+--     stbuf->f_bfree   = (fsblkcnt_t)avail_k;
+--     stbuf->f_bavail  = (fsblkcnt_t)avail_k;
+--     stbuf->f_namemax = 255;
+--+
+--+    {
+--+        lock_guard<mutex> g(statfs_lock);
+--+        statfs_cached = *stbuf;
+--+        statfs_cached_at = time(NULL);
+--+        statfs_cached_valid = true;
+--+    }
+--     return 0;
+-- }
+-- 
+--@@ -737,9 +910,12 @@ static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
+--     // Make the file exist on the device now (empty); flush will push contents.
+--     shell_escape_path(path_string);
+--     shell_escape_path(local_path_string);
+---    adb_push(local_path_string, path_string);
+--+    string dev = devPath(path);
+--+    shell_escape_path(dev);
+--+    adb_push(local_path_string, dev);
+--     adb_shell("sync");
+--     invalidateCache(path_string);
+--+    invalidateParentListing(path);
+-- 
+--     return 0;
+-- }
+--@@ -759,31 +935,75 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
+--     shell_escape_path(path_string);
+--     shell_escape_path(local_path_string);
+-- 
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);
+--+
+--     cout << "-- adb_open --" << path_string << " " << local_path_string << "\n";
+--     if (!fileTruncated[path_string]){
+--         queue<string> output;
+--         string command = "ls -l -a -d '";
+---        command.append(path_string);
+--+        command.append(dev_escaped);
+--         command.append("'");
+---        cout << command<<"\n";
+---        output = adb_shell(command);
+--+        // DroidMount (fast browsing): a read-only open may ride on a fresh
+--+        // cached stat (30 s TTL, populated by readdir/getattr) and skip the
+--+        // `ls` adb spawn entirely — Finder opens files to inspect/preview
+--+        // them, and every such open used to cost a device round trip.
+--+        // Write opens always verify against the device (they pull current
+--+        // content into the temp file).
+--+        if ((fi->flags & O_ACCMODE) == O_RDONLY) {
+--+            map<string,fileCache>::iterator it = fileData.find(path_string);
+--+            if (it != fileData.end() && !it->second.statOutput.empty()
+--+                && it->second.timestamp + 30 >= time(NULL)) {
+--+                output.push(it->second.statOutput);
+--+            }
+--+        }
+--+        if (output.empty()) {
+--+            cout << command<<"\n";
+--+            output = adb_shell(command);
+--+        }
+--+        if (output.empty())
+--+            return -EIO;
+--         vector<string> output_chunk = make_array(output.front());
+--         if (!is_valid_ls_output(output_chunk[0])) {
+--           return -ENOENT;
+--         }
+---        path_string.assign(path);
+---        local_path_string = tempDirPath;
+---        string_replacer(path_string,"/","-");
+---        local_path_string.append(path_string);
+---        path_string.assign(path);
+---        shell_escape_path(path_string);
+---        shell_escape_path(local_path_string);
+---        adb_pull(path_string,local_path_string);
+--+        if ((fi->flags & O_ACCMODE) != O_RDONLY) {
+--+            // Serialize per-path pulls so two concurrent opens of the same
+--+            // file can't clobber each other's temp copy.
+--+            shared_ptr<mutex> pl = pullMutexFor(path);
+--+            lock_guard<mutex> plock(*pl);
+--+            adb_pull(dev_escaped, local_path_string);
+--+        } else {
+--+            // Finder often opens files just to inspect or preview them. Keep
+--+            // read-only opens cheap: no pull here; adb_read fetches only the
+--+            // requested ranges (dd), upgrading to a full pull when the
+--+            // client clearly wants the content.
+--+            if (parse_ls_is_dir(output.front()))
+--+                return -EISDIR;
+--+            int fd = open(filehandle_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+--+            if (fd == -1)
+--+                return -errno;
+--+            {
+--+                lock_guard<mutex> g(roStateLock);
+--+                ReadOnlyState st;
+--+                st.size = parse_ls_size(output.front());
+--+                st.pulled = false;
+--+                st.ddBytes = 0;
+--+                st.pullFd = -1;
+--+                roState[fd] = st;
+--+            }
+--+            fi->fh = fd;
+--+            fi->direct_io = 1;
+--+            return 0;
+--+        }
+--     } else {
+--         fileTruncated[path_string] = false;
+--     }
+-- 
+--     fi->fh = open(filehandle_path.c_str(), fi->flags);
+--+    if (fi->fh == -1)
+--+        return -errno;
+-- 
+--     return 0;
+-- }
+--@@ -791,6 +1011,139 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
+-- static int adb_read(const char *path, char *buf, size_t size, off_t offset,
+--     struct fuse_file_info *fi)
+-- {
+--+    if ((fi->flags & O_ACCMODE) == O_RDONLY) {
+--+        if (offset < 0)
+--+            return -EINVAL;
+--+        if (size == 0)
+--+            return 0;
+--+
+--+        // Per-open state registered by adb_open (fd in fi->fh).
+--+        ReadOnlyState st;
+--+        st.size = -1; st.pulled = false; st.ddBytes = 0; st.pullFd = -1;
+--+        {
+--+            lock_guard<mutex> g(roStateLock);
+--+            map<int, ReadOnlyState>::iterator it = roState.find(fi->fh);
+--+            if (it != roState.end()) st = it->second;
+--+        }
+--+
+--+        // Clamp the request to EOF when the size is known: no adb spawn at all
+--+        // for reads past end of file.
+--+        if (st.size >= 0) {
+--+            if ((long long)offset >= st.size) return 0;
+--+            if ((long long)size > st.size - offset)
+--+                size = (size_t)(st.size - offset);
+--+            if (size == 0) return 0;
+--+        }
+--+
+--+        string local_path_string = tempDirPath;
+--+        string local_key = path;
+--+        string_replacer(local_key, "/", "-");
+--+        local_path_string += local_key;
+--+
+--+        // Decide: one-shot full pull (fast from then on) or a cheap dd range
+--+        // read? Small files always pull; a big single read means the client is
+--+        // consuming the content; a client that has dd-fetched a lot upgrades.
+--+        if (!st.pulled) {
+--+            bool fullPull = false;
+--+            if (st.size >= 0 && st.size <= FULL_PULL_MAX)
+--+                fullPull = true;
+--+            else if (size >= LARGE_READ)
+--+                fullPull = true;
+--+            else if (st.size > 0 && st.size <= PULL_UPGRADE_MAX && st.ddBytes >= PULL_UPGRADE_AT)
+--+                fullPull = true;
+--+
+--+            if (fullPull) {
+--+                string remote_escaped(devPath(path));
+--+                string local_escaped = local_path_string;
+--+                shell_escape_path(remote_escaped);
+--+                shell_escape_path(local_escaped);
+--+                shared_ptr<mutex> pl = pullMutexFor(path);
+--+                lock_guard<mutex> plock(*pl);
+--+                // Another opener may have pulled this very file while we
+--+                // waited for the per-path lock; reuse it instead of re-pulling.
+--+                struct stat l;
+--+                bool ready = false;
+--+                if (stat(local_path_string.c_str(), &l) == 0) {
+--+                    ready = (st.size >= 0) ? (l.st_size == st.size)
+--+                                           : (l.st_size > 0);
+--+                }
+--+                if (!ready) {
+--+                    adb_pull(remote_escaped, local_escaped);
+--+                    ready = false;
+--+                    if (stat(local_path_string.c_str(), &l) == 0) {
+--+                        ready = (st.size >= 0) ? (l.st_size == st.size)
+--+                                               : (l.st_size > 0);
+--+                    }
+--+                }
+--+                // adb pull replaces the temp file with a new inode, so the
+--+                // fd from adb_open is stale; re-open for serving reads.
+--+                if (ready && st.pullFd < 0)
+--+                    st.pullFd = open(local_path_string.c_str(), O_RDONLY);
+--+                // Pull failed (device vanished, I/O error): fall through to dd,
+--+                // which serves whatever the device has right now.
+--+                st.pulled = ready && st.pullFd >= 0;
+--+                {
+--+                    lock_guard<mutex> g(roStateLock);
+--+                    roState[fi->fh] = st;
+--+                }
+--+            }
+--+        }
+--+
+--+        if (st.pulled) {
+--+            int res = pread(st.pullFd, buf, size, offset);
+--+            if (res == -1) res = -errno;
+--+            return res;
+--+        }
+--+
+--+        // Cheap path: fetch just the requested range with dd. One adb spawn
+--+        // per read, but only the bytes actually wanted cross the wire.
+--+        const size_t block_size = 4096;
+--+        size_t fetch = (size > MAX_DD_FETCH) ? MAX_DD_FETCH : size;
+--+        unsigned long long start_block = (unsigned long long)offset / block_size;
+--+        size_t block_offset = (size_t)offset % block_size;
+--+        size_t blocks = (block_offset + fetch + block_size - 1) / block_size;
+--+
+--+        string remote_path(devPath(path));
+--+        // Quote the device path for the Android shell, then quote that whole
+--+        // script for the Mac shell which launches adb.
+--+        string device_quoted = "'";
+--+        for (size_t i = 0; i < remote_path.size(); ++i) {
+--+            if (remote_path[i] == '\'') device_quoted += "'\\''";
+--+            else device_quoted += remote_path[i];
+--+        }
+--+        device_quoted += "'";
+--+        ostringstream script;
+--+        script << "dd if=" << device_quoted << " bs=" << block_size
+--+               << " skip=" << start_block << " count=" << blocks << " 2>/dev/null";
+--+        string script_quoted = "'";
+--+        for (size_t i = 0; i < script.str().size(); ++i) {
+--+            if (script.str()[i] == '\'') script_quoted += "'\\''";
+--+            else script_quoted += script.str()[i];
+--+        }
+--+        script_quoted += "'";
+--+        string command = "adb exec-out sh -c ";
+--+        command += script_quoted;
+--+
+--+        FILE *pipe = popen(command.c_str(), "r");
+--+        if (!pipe)
+--+            return -errno;
+--+        vector<char> chunk(blocks * block_size);
+--+        size_t bytes = fread(chunk.data(), 1, chunk.size(), pipe);
+--+        int status = pclose(pipe);
+--+        if (bytes <= block_offset)
+--+            return status == 0 ? 0 : -EIO;
+--+        size_t available = bytes - block_offset;
+--+        size_t copied = available < fetch ? available : fetch;
+--+        memcpy(buf, chunk.data() + block_offset, copied);
+--+        {
+--+            lock_guard<mutex> g(roStateLock);
+--+            map<int, ReadOnlyState>::iterator it = roState.find(fi->fh);
+--+            if (it != roState.end())
+--+                it->second.ddBytes += (long long)copied;
+--+        }
+--+        return (int)copied;
+--+    }
+--+
+--     int fd;
+--     int res;
+--     fd = fi->fh; //open(local_path_string.c_str(), O_RDWR);
+--@@ -835,16 +1188,20 @@ static int adb_flush(const char *path, struct fuse_file_info *fi) {
+-- 
+--     shell_escape_path(path_string);
+--     shell_escape_path(local_path_string);
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);
+-- 
+--     int flags = fi->flags;
+--     int fd = fi->fh;
+--     cout << "flag is: "<< flags <<"\n";
+--     invalidateCache(path_string);
+--     if (filePendingWrite[fd]) {
+--+        invalidateParentListing(path);
+--         filePendingWrite[fd] = false;
+---        adb_push(local_path_string, path_string);
+--+        adb_push(local_path_string, dev_escaped);
+--         adb_shell("sync");
+---        if (adbfs_conf.rescan) adb_rescan_file(path_string);
+--+        if (adbfs_conf.rescan) adb_rescan_file(dev);
+--     }
+--     return 0;
+-- }
+--@@ -861,11 +1218,24 @@ static int adb_release(const char *path, struct fuse_file_info *fi) {
+-- 
+--     // untouched
+--     int fd = fi->fh;
+---    filePendingWrite.erase(filePendingWrite.find(fd));
+---    close(fd);
+---    
+--+    map<int, bool>::iterator pending = filePendingWrite.find(fd);
+--+    if (pending != filePendingWrite.end())
+--+        filePendingWrite.erase(pending);
+--+    if (fd >= 0) {
+--+        int pullFd = -1;
+--+        {
+--+            lock_guard<mutex> g(roStateLock);
+--+            map<int, ReadOnlyState>::iterator it = roState.find(fd);
+--+            if (it != roState.end()) pullFd = it->second.pullFd;
+--+            roState.erase(fd);
+--+        }
+--+        if (pullFd >= 0) close(pullFd);
+--+        if (close(fd) == -1)
+--+            return -errno;
+--+    }
+--+
+--     // remove local copy
+---    unlink(local_path_string.c_str());    
+--+    unlink(local_path_string.c_str());
+--     return 0;
+-- }
+-- 
+--@@ -881,6 +1251,10 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
+-- 
+--     shell_escape_path(path_string);
+-- 
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);
+--+
+--     bool set_atime = true;
+--     bool set_mtime = true;
+--     struct timespec atime = ts[0];
+--@@ -907,7 +1281,7 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
+--         command.append("touch -a -d ");
+--         command.append(format_touch_time(atime, touch_gnu_mode));
+--         command.append(" '");
+---        command.append(path_string);
+--+        command.append(dev_escaped);
+--         command.append("'");
+--         if (set_mtime)
+--             command.append(" && ");
+--@@ -916,7 +1290,7 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
+--         command.append("touch -m -d ");
+--         command.append(format_touch_time(mtime, touch_gnu_mode));
+--         command.append(" '");
+---        command.append(path_string);
+--+        command.append(dev_escaped);
+--         command.append("'");
+--     }
+--     cout << command<<"\n";
+--@@ -944,7 +1318,11 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
+--     }
+-- 
+--     // If we forgot to mount -o rescan then we can remount and touch to trigger the scan.
+---    if (adbfs_conf.rescan) adb_rescan_file(path_string);
+--+    if (adbfs_conf.rescan) adb_rescan_file(dev);
+--+
+--+    // The listing shows mtime; a changed timestamp makes the cached parent
+--+    // listing stale.
+--+    invalidateParentListing(path);
+-- 
+--     return 0;
+-- }
+--@@ -961,23 +1339,27 @@ static int adb_truncate(const char *path, off_t size) {
+--     string local_path_string_escaped = local_path_string;
+--     shell_escape_path(path_string);
+--     shell_escape_path(local_path_string_escaped);
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);
+-- 
+-- 
+--     queue<string> output;
+--     cout << "adb_truncate" << endl;
+--     string command = "ls -l -a -d '";
+---    command.append(path_string);
+--+    command.append(dev_escaped);
+--     command.append("'");
+--     cout << command << "\n";
+--     output = adb_shell(command);
+--     vector<string> output_chunk = make_array(output.front());
+--     if (output_chunk[0][0] == '/'){
+---        adb_pull(path_string,local_path_string_escaped);
+--+        adb_pull(dev_escaped,local_path_string_escaped);
+--     }
+-- 
+--     fileTruncated[path_string] = true;
+-- 
+--     invalidateCache(path_string);
+--+    invalidateParentListing(path);
+-- 
+--     cout << "truncate[path=" << local_path_string << "][size=" << size << "]" << endl;
+-- 
+--@@ -998,11 +1380,15 @@ static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
+-- 
+--     shell_escape_path(path_string);
+--     shell_escape_path(local_path_string);
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);
+-- 
+---    adb_push(local_path_string,path_string);
+--+    adb_push(local_path_string,dev_escaped);
+--     adb_shell("sync");
+-- 
+--     invalidateCache(path_string);
+--+    invalidateParentListing(path);
+-- 
+--     return 0;
+-- }
+--@@ -1018,13 +1404,17 @@ static int adb_mkdir(const char *path, mode_t mode) {
+--     path_string.assign(path);
+-- 
+--     shell_escape_path(path_string);
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);
+-- 
+--     string command;
+--     command.assign("mkdir '");
+---    command.append(path_string);
+--+    command.append(dev_escaped);
+--     command.append("'");
+--     adb_shell(command);
+--     invalidateCache(path_string);
+--+    invalidateParentListing(path);
+--     return 0;
+-- }
+-- 
+--@@ -1044,19 +1434,28 @@ static int adb_rename(const char *from, const char *to) {
+--     shell_escape_path(to_string);
+-- 
+-- 
+--+    string dev_from = devPath(from);
+--+    string dev_to = devPath(to);
+--+    string dev_from_escaped = dev_from;
+--+    string dev_to_escaped = dev_to;
+--+    shell_escape_path(dev_from_escaped);
+--+    shell_escape_path(dev_to_escaped);
+--+
+--     string command = "mv '";
+---    command.append(from_string);
+--+    command.append(dev_from_escaped);
+--     command.append("' '");
+---    command.append(to_string);
+--+    command.append(dev_to_escaped);
+--     command.append("'");
+--     cout << "Renaming " << from << " to " << to <<"\n";
+--     adb_shell(command);
+--     if (adbfs_conf.rescan) {
+---        adb_rescan_file(from);
+---        adb_rescan_file(to);
+--+        adb_rescan_file(dev_from);
+--+        adb_rescan_file(dev_to);
+--     }
+--     invalidateCache(string(from));
+--     invalidateCache(string(to));
+--+    invalidateParentListing(from);
+--+    invalidateParentListing(to);
+--     return 0;
+-- }
+-- 
+--@@ -1072,14 +1471,17 @@ static int adb_rmdir(const char *path) {
+-- 
+--     shell_escape_path(path_string);
+--     shell_escape_path(local_path_string);
+---
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);
+-- 
+--     string command = "rmdir '";
+---    command.append(path_string);
+--+    command.append(dev_escaped);
+--     command.append("'");
+--     adb_shell(command);
+---    if (adbfs_conf.rescan) adb_rescan_dir_removed(path_string);
+--+    if (adbfs_conf.rescan) adb_rescan_dir_removed(dev);
+--     invalidateCache(path_string);
+--+    invalidateParentListing(path);
+-- 
+--     //rmdir(local_path_string.c_str());
+--     return 0;
+--@@ -1097,13 +1499,17 @@ static int adb_unlink(const char *path) {
+-- 
+--     shell_escape_path(path_string);
+--     shell_escape_path(local_path_string);
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);
+-- 
+--     string command = "rm '";
+---    command.append(path_string);
+--+    command.append(dev_escaped);
+--     command.append("'");
+--     adb_shell(command);
+---    if (adbfs_conf.rescan) adb_rescan_file(path_string);
+--+    if (adbfs_conf.rescan) adb_rescan_file(dev);
+--     invalidateCache(path_string);
+--+    invalidateParentListing(path);
+--     unlink(local_path_string.c_str());
+--     return 0;
+-- }
+--@@ -1113,6 +1519,9 @@ static int adb_readlink(const char *path, char *buf, size_t size)
+--     cout << "adb_readlink" << endl;
+--     string path_string(path);
+--     shell_escape_path(path_string);
+--+    string dev = devPath(path);
+--+    string dev_escaped = dev;
+--+    shell_escape_path(dev_escaped);
+-- 
+--     queue<string> output;
+-- 
+--@@ -1126,7 +1535,7 @@ static int adb_readlink(const char *path, char *buf, size_t size)
+--     if (fileData.find(path_string) ==  fileData.end()
+-- 	|| fileData[path_string].timestamp + 30 < time(NULL)) {
+--         string command = "ls -l -a -d '";
+---        command.append(path_string);
+--+        command.append(dev_escaped);
+--         command.append("'");
+--         output = adb_shell(command);
+--         if (output.empty())
+--@@ -1216,5 +1625,25 @@ int main(int argc, char *argv[])
+--     memset(&adbfs_conf, 0, sizeof(adbfs_conf));
+--     fuse_opt_parse(&args, &adbfs_conf, adb_opts, NULL);
+-- 
+--+    // DroidMount: mount <rootdir> as the volume root (default: whole device).
+--+    if (adbfs_conf.rootdir) {
+--+        devRoot = adbfs_conf.rootdir;
+--+        while (devRoot.size() > 1 && devRoot[devRoot.size() - 1] == '/')
+--+            devRoot.erase(devRoot.size() - 1);
+--+        if (!devRoot.empty() && devRoot[0] != '/')
+--+            devRoot = "/" + devRoot;
+--+        if (devRoot != "/") {
+--+            // /sdcard is a symlink on most phones; `ls -ld` on a symlink would
+--+            // look like "no such file" to the rest of the daemon, so resolve
+--+            // to the real directory (e.g. /storage/emulated/0).
+--+            queue<string> out = adb_shell("readlink -f '" + devRoot + "'");
+--+            if (!out.empty() && !out.front().empty() &&
+--+                out.front()[0] == '/' && out.front() != devRoot) {
+--+                devRoot = out.front();
+--+            }
+--+        }
+--+        cout << "adbfs serving rootdir: " << devRoot << "\n";
+--+    }
+--+
+--     return fuse_main(args.argc, args.argv, &adbfs_oper, NULL);
+-- }
+-diff --git a/vendor/adbfs-rootless/adbfs.cpp b/vendor/adbfs-rootless/adbfs.cpp
+-index 2edaf54..8dcb217 100644
+---- a/vendor/adbfs-rootless/adbfs.cpp
+-+++ b/vendor/adbfs-rootless/adbfs.cpp
+-@@ -514,8 +514,26 @@ bool is_valid_ls_output(const string& file) {
+-   return true;
 - }
 - 
--+// DroidMount (fast browsing): short-TTL cache of `ls -la` directory listings,
--+// keyed like fileData (escaped FUSE path). Finder re-lists a directory on
--+// focus changes, refreshes and back-navigation; serving those from a 2 s
--+// cache makes navigation instant while bounding staleness for changes made
--+// outside the mount (camera, media scanner, bulk transfers that bypass the
--+// mount). Mutations through the mount invalidate the affected parent
--+// immediately (invalidateParentListing).
--+static const time_t DIR_LISTING_TTL = 2;
--+struct DirListing {
--+    vector<string> lines;
--+    time_t at;
--+};
--+static map<string, DirListing> dirListings;
--+static mutex dirListingsLock;
--+
--+static bool dirListingGet(const string& key, vector<string>& lines) {
--+    lock_guard<mutex> g(dirListingsLock);
--+    map<string, DirListing>::iterator it = dirListings.find(key);
--+    if (it == dirListings.end()) return false;
--+    if (time(NULL) - it->second.at >= DIR_LISTING_TTL) {
--+        dirListings.erase(it);
--+        return false;
--+    }
--+    lines = it->second.lines;
--+    return true;
+-+/* macOS AppleDouble sidecars ("._name"): Finder writes these next to every copy and
+-+   treats failure as error -43. They are useless on Android, so swallow them. */
+-+static bool is_appledouble(const char *path) {
+-+    const char *b = strrchr(path, '/');
+-+    b = b ? b + 1 : path;
+-+    return b[0] == '.' && b[1] == '_';
 -+}
+-+#define SWALLOW(path, ret) if (is_appledouble(path)) return (ret)
 -+
--+static void dirListingPut(const string& key, const vector<string>& lines) {
--+    lock_guard<mutex> g(dirListingsLock);
--+    DirListing e;
--+    e.lines = lines;
--+    e.at = time(NULL);
--+    dirListings[key] = e;
--+}
--+
--+// DroidMount (fast browsing): drop the cached listing of the PARENT of a FUSE
--+// path so the next readdir re-fetches from the device after a mutation.
--+// (The mutated entry's own fileData stat is handled by invalidateCache.)
--+static void invalidateParentListing(const string& path) {
--+    string parent;
--+    if (path.empty() || path == "/") {
--+        parent = "/";
--+    } else {
--+        size_t slash = path.find_last_of('/');
--+        parent = (slash == 0) ? "/" : path.substr(0, slash);
--+    }
--+    string key = parent;
--+    shell_escape_path(key);
--+    lock_guard<mutex> g(dirListingsLock);
--+    dirListings.erase(key);
--+}
--+
-- /**
--    Make a secure temporary directory for each mounted filesystem. Use with
--    ANDROID_SERIAL environment variable to mount multiple phones at once.
--@@ -310,9 +409,10 @@ queue<string> adb_push(const string& local_source,
+- static int adb_getattr(const char *path, struct stat *stbuf)
 - {
--     string cmd;
--     adb_push_pull_cmd(cmd, true, local_source, remote_destination);
---    queue<string> res = exec_command(cmd);
---    invalidateCache(remote_destination);
---    return res;
--+    // Note: no invalidateCache here — cache keys are FUSE paths (relative to
--+    // the mountpoint), while remote_destination is the full device path.
--+    // Callers invalidate the cache themselves.
--+    return exec_command(cmd);
-- }
-- 
-- /**
--@@ -424,14 +524,16 @@ static int adb_getattr(const char *path, struct stat *stbuf)
--     queue<string> output;
--     string path_string;
--     path_string.assign(path);
---    shell_escape_path(path_string);
--+    shell_escape_path(path_string);   // cache key: FUSE path
--+    string dev = devPath(path);
--+    shell_escape_path(dev);           // device command: full device path
--     // TODO /caching?
--     //
--     vector<string> output_chunk;
--     if (fileData.find(path_string) ==  fileData.end()
-- 	|| fileData[path_string].timestamp + 30 < time(NULL)) {
--         string command = "ls -l -a -d '";
---        command.append(path_string);
--+        command.append(dev);
--         command.append("'");
--         output = adb_shell(command, true);
--         if (output.empty()) return -EAGAIN; /* no phone */
--@@ -594,55 +696,69 @@ static int adb_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
--     local_path_string.append(path_string);
--     path_string.assign(path);
-- 
---    shell_escape_path(path_string);
---
---    queue<string> output;
---    string command = "ls -l -a '";
---    command.append(path_string);
---    command.append("'");
---    output = adb_shell(command);
--+    shell_escape_path(path_string);   // cache key: FUSE path
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);   // device command: full device path
--+
--+    // DroidMount: re-listings within the TTL come from cache (see the
--+    // DIR_LISTING_TTL block above). An empty reply means the phone is gone —
--+    // don't cache that, or files would vanish from the listing for 2 s.
--+    vector<string> lines;
--+    if (!dirListingGet(path_string, lines)) {
--+        string command = "ls -l -a '";
--+        command.append(dev_escaped);
--+        command.append("'");
--+        queue<string> output = adb_shell(command);
--+        if (!output.empty()) {
--+            while (!output.empty()) {
--+                lines.push_back(output.front());
--+                output.pop();
--+            }
--+            dirListingPut(path_string, lines);
--+        }
+-+    if (is_appledouble(path)) {
+-+        memset(stbuf, 0, sizeof(struct stat));
+-+        stbuf->st_mode = S_IFREG | 0644;
+-+        stbuf->st_nlink = 1;
+-+        stbuf->st_uid = getuid();
+-+        stbuf->st_gid = getgid();
+-+        stbuf->st_atime = stbuf->st_mtime = stbuf->st_ctime = time(NULL);
+-+        return 0;
 -+    }
-- 
--     /* cannot tell between "no phone" and "empty directory" */
---    cout << "found files: " << output.size() << endl;
---    while (output.size() > 0) {
--+    cout << "found files: " << lines.size() << endl;
--+    for (size_t li = 0; li < lines.size(); ++li) {
--         // skip lines too short to process (should not happen)
---        if (output.front().length() >= 3) {
--+        if (lines[li].length() >= 3) {
--             // we can get e.g. "permission denied" during listing, need to check every line separately
---            if (!is_valid_ls_output(output.front())) {
--+            if (!is_valid_ls_output(lines[li])) {
--                 // error format: "lstat '//efs' failed: Permission denied"
--                 if (
---                     output.front().length() > sizeof(PERMISSION_ERR_MSG) &&
---                     (!output.front().compare(output.front().length() - sizeof(PERMISSION_ERR_MSG) + 1,
---                                            sizeof(PERMISSION_ERR_MSG) - 1, PERMISSION_ERR_MSG))) {
---                    size_t nameStart = output.front().rfind("/") + 1;
---                    const string& fname_l = output.front().substr(nameStart, output.front().find("' ") - nameStart);
--+                     lines[li].length() > sizeof(PERMISSION_ERR_MSG) &&
--+                     (!lines[li].compare(lines[li].length() - sizeof(PERMISSION_ERR_MSG) + 1,
--+                                        sizeof(PERMISSION_ERR_MSG) - 1, PERMISSION_ERR_MSG))) {
--+                    size_t nameStart = lines[li].rfind("/") + 1;
--+                    const string& fname_l = lines[li].substr(nameStart, lines[li].find("' ") - nameStart);
--                     cout << "Adding file:" << fname_l << ":" << endl;
--                     filler(buf, fname_l.c_str(), NULL, 0);
--                     const string& path_string_c = path_string
--                         + (path_string == "/" ? "" : "/") + fname_l;
-- 
---                    cout << "caching " << path_string_c << " = " << output.front() <<  endl;
--+                    cout << "caching " << path_string_c << " = " << lines[li] <<  endl;
--                     fileData[path_string_c].statOutput.erase();
--                     fileData[path_string_c].timestamp = time(NULL);
--                     cout << "cached " << endl;
--                 }
--             } else {
--                 // Start of filename = `ls -la` time separator + 4
---                size_t nameStart = output.front().find_first_of(":") + 4;
---                const string& fname_l = output.front().substr(nameStart);
--+                size_t nameStart = lines[li].find_first_of(":") + 4;
--+                const string& fname_l = lines[li].substr(nameStart);
--                 const string fname_n = fname_l.substr(0, fname_l.find(" -> "));
--                 cout << "Adding file:" << fname_n <<":" << endl;
--                 filler(buf, fname_n.c_str(), NULL, 0);
--                 const string path_string_c = path_string
--                     + (path_string == "/" ? "" : "/") + fname_n;
-- 
---                cout << "caching " << path_string_c << " = " << output.front() <<  endl;
---                fileData[path_string_c].statOutput = output.front();
--+                cout << "caching " << path_string_c << " = " << lines[li] <<  endl;
--+                fileData[path_string_c].statOutput = lines[li];
--                 fileData[path_string_c].timestamp = time(NULL);
--                 cout << "cached " << endl;
--             }
--         }
---        output.pop();
--     }
--     cout << "done with found files" << endl;
-- 
--@@ -658,6 +774,41 @@ static bool str_all_digits(const string& s) {
--     return true;
-- }
-- 
--+// DroidMount (lazy-reads): read the size field out of an `ls -l -a -d` line.
--+// Layout: mode nlink owner group size date time name, but when the nlink
--+// column is 0 the owner/group pair shifts left (mirrors adb_getattr's
--+// uid_offset, which indexes the size as uid_offset + 3).
--+static long long parse_ls_size(const string& line) {
--+    if (!is_valid_ls_output(line)) return -1;
--+    vector<string> t = make_array(line);
--+    int uid_offset = 0;
--+    if (t.size() >= 2 && str_all_digits(t[1]) && atoi(t[1].c_str()) > 0)
--+        uid_offset = 1;
--+    size_t sizeIdx = (size_t)(3 + uid_offset);
--+    if (t.size() < sizeIdx + 1) return -1;
--+    if (!str_all_digits(t[sizeIdx])) return -1;
--+    return atoll(t[sizeIdx].c_str());
--+}
--+
--+static bool parse_ls_is_dir(const string& line) {
--+    return is_valid_ls_output(line) && line[0] == 'd';
--+}
--+
--+// DroidMount (lazy-reads) strategy thresholds.
--+//
--+// Files at or under FULL_PULL_MAX are pulled in full on first read: one adb
--+// call, then every subsequent read is a fast local pread. Above it we stay
--+// on dd range reads (cheap peeks: thumbnails / Quick Look of a big video)
--+// unless the client shows it really wants the content:
--+//   - a single read request of >= LARGE_READ (consumers read in big chunks), or
--+//   - cumulative dd bytes >= PULL_UPGRADE_AT (file must be <= PULL_UPGRADE_MAX).
--+static const long long FULL_PULL_MAX    = 32LL * 1024 * 1024;
--+static const long long LARGE_READ       = 128LL * 1024;
--+static const long long PULL_UPGRADE_MAX = 256LL * 1024 * 1024;
--+static const long long PULL_UPGRADE_AT  = 8LL * 1024 * 1024;
--+// Bound a single dd fetch so a huge read request can't blow up the buffer.
--+static const size_t   MAX_DD_FETCH      = 8 * 1024 * 1024;
--+
-- /*
--    adbFS implementation of fuse_operations.statfs.
-- 
--@@ -670,10 +821,25 @@ static bool str_all_digits(const string& s) {
--    Filesystem 1K-blocks Used Available [Use%] Mounted-on, so the numeric tokens are
--    [total, used, available]; df -k blocks are 1 KiB.
+-     cout << "adb_getattr" << endl;
+-     int res = 0;
+-     struct passwd * foruid;
+-@@ -890,6 +908,7 @@ static int adb_statfs(const char *path, struct statvfs *stbuf) {
 -  */
--+static struct statvfs statfs_cached;
--+static time_t statfs_cached_at = 0;
--+static bool statfs_cached_valid = false;
--+static mutex statfs_lock;
--+
-- static int adb_statfs(const char *path, struct statvfs *stbuf) {
--     (void)path;   // always report /sdcard, regardless of which path was queried
--     memset(stbuf, 0, sizeof(struct statvfs));
+- static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
+- {
+-+    SWALLOW(path, 0);
+-     string path_string;
+-     string local_path_string;
+-     path_string.assign(path);
+-@@ -922,6 +941,7 @@ static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 - 
--+    // DroidMount: Finder/NFS probe free space often; `df` is one adb spawn,
--+    // so serve a short-TTL cache instead of hitting the device every call.
--+    {
--+        lock_guard<mutex> g(statfs_lock);
--+        if (statfs_cached_valid && time(NULL) - statfs_cached_at < 5) {
--+            *stbuf = statfs_cached;
--+            return 0;
--+        }
--+    }
--+
--     queue<string> output = adb_shell("df -k /sdcard");
-- 
--     unsigned long long total_k = 0, avail_k = 0;
--@@ -701,6 +867,13 @@ static int adb_statfs(const char *path, struct statvfs *stbuf) {
--     stbuf->f_bfree   = (fsblkcnt_t)avail_k;
--     stbuf->f_bavail  = (fsblkcnt_t)avail_k;
--     stbuf->f_namemax = 255;
--+
--+    {
--+        lock_guard<mutex> g(statfs_lock);
--+        statfs_cached = *stbuf;
--+        statfs_cached_at = time(NULL);
--+        statfs_cached_valid = true;
--+    }
--     return 0;
-- }
-- 
--@@ -737,9 +910,12 @@ static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
--     // Make the file exist on the device now (empty); flush will push contents.
--     shell_escape_path(path_string);
--     shell_escape_path(local_path_string);
---    adb_push(local_path_string, path_string);
--+    string dev = devPath(path);
--+    shell_escape_path(dev);
--+    adb_push(local_path_string, dev);
--     adb_shell("sync");
--     invalidateCache(path_string);
--+    invalidateParentListing(path);
-- 
--     return 0;
-- }
--@@ -759,31 +935,75 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
--     shell_escape_path(path_string);
--     shell_escape_path(local_path_string);
-- 
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);
--+
--     cout << "-- adb_open --" << path_string << " " << local_path_string << "\n";
--     if (!fileTruncated[path_string]){
--         queue<string> output;
--         string command = "ls -l -a -d '";
---        command.append(path_string);
--+        command.append(dev_escaped);
--         command.append("'");
---        cout << command<<"\n";
---        output = adb_shell(command);
--+        // DroidMount (fast browsing): a read-only open may ride on a fresh
--+        // cached stat (30 s TTL, populated by readdir/getattr) and skip the
--+        // `ls` adb spawn entirely — Finder opens files to inspect/preview
--+        // them, and every such open used to cost a device round trip.
--+        // Write opens always verify against the device (they pull current
--+        // content into the temp file).
--+        if ((fi->flags & O_ACCMODE) == O_RDONLY) {
--+            map<string,fileCache>::iterator it = fileData.find(path_string);
--+            if (it != fileData.end() && !it->second.statOutput.empty()
--+                && it->second.timestamp + 30 >= time(NULL)) {
--+                output.push(it->second.statOutput);
--+            }
--+        }
--+        if (output.empty()) {
--+            cout << command<<"\n";
--+            output = adb_shell(command);
--+        }
--+        if (output.empty())
--+            return -EIO;
--         vector<string> output_chunk = make_array(output.front());
--         if (!is_valid_ls_output(output_chunk[0])) {
--           return -ENOENT;
--         }
---        path_string.assign(path);
---        local_path_string = tempDirPath;
---        string_replacer(path_string,"/","-");
---        local_path_string.append(path_string);
---        path_string.assign(path);
---        shell_escape_path(path_string);
---        shell_escape_path(local_path_string);
---        adb_pull(path_string,local_path_string);
--+        if ((fi->flags & O_ACCMODE) != O_RDONLY) {
--+            // Serialize per-path pulls so two concurrent opens of the same
--+            // file can't clobber each other's temp copy.
--+            shared_ptr<mutex> pl = pullMutexFor(path);
--+            lock_guard<mutex> plock(*pl);
--+            adb_pull(dev_escaped, local_path_string);
--+        } else {
--+            // Finder often opens files just to inspect or preview them. Keep
--+            // read-only opens cheap: no pull here; adb_read fetches only the
--+            // requested ranges (dd), upgrading to a full pull when the
--+            // client clearly wants the content.
--+            if (parse_ls_is_dir(output.front()))
--+                return -EISDIR;
--+            int fd = open(filehandle_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
--+            if (fd == -1)
--+                return -errno;
--+            {
--+                lock_guard<mutex> g(roStateLock);
--+                ReadOnlyState st;
--+                st.size = parse_ls_size(output.front());
--+                st.pulled = false;
--+                st.ddBytes = 0;
--+                st.pullFd = -1;
--+                roState[fd] = st;
--+            }
--+            fi->fh = fd;
--+            fi->direct_io = 1;
--+            return 0;
--+        }
--     } else {
--         fileTruncated[path_string] = false;
--     }
-- 
--     fi->fh = open(filehandle_path.c_str(), fi->flags);
--+    if (fi->fh == -1)
--+        return -errno;
-- 
--     return 0;
-- }
--@@ -791,6 +1011,139 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
+- static int adb_open(const char *path, struct fuse_file_info *fi)
+- {
+-+    SWALLOW(path, 0);
+-     string path_string;
+-     string local_path_string;
+-     path_string.assign(path);
+-@@ -1011,6 +1031,7 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
 - static int adb_read(const char *path, char *buf, size_t size, off_t offset,
 -     struct fuse_file_info *fi)
 - {
--+    if ((fi->flags & O_ACCMODE) == O_RDONLY) {
--+        if (offset < 0)
--+            return -EINVAL;
--+        if (size == 0)
--+            return 0;
--+
--+        // Per-open state registered by adb_open (fd in fi->fh).
--+        ReadOnlyState st;
--+        st.size = -1; st.pulled = false; st.ddBytes = 0; st.pullFd = -1;
--+        {
--+            lock_guard<mutex> g(roStateLock);
--+            map<int, ReadOnlyState>::iterator it = roState.find(fi->fh);
--+            if (it != roState.end()) st = it->second;
--+        }
--+
--+        // Clamp the request to EOF when the size is known: no adb spawn at all
--+        // for reads past end of file.
--+        if (st.size >= 0) {
--+            if ((long long)offset >= st.size) return 0;
--+            if ((long long)size > st.size - offset)
--+                size = (size_t)(st.size - offset);
--+            if (size == 0) return 0;
--+        }
--+
--+        string local_path_string = tempDirPath;
--+        string local_key = path;
--+        string_replacer(local_key, "/", "-");
--+        local_path_string += local_key;
--+
--+        // Decide: one-shot full pull (fast from then on) or a cheap dd range
--+        // read? Small files always pull; a big single read means the client is
--+        // consuming the content; a client that has dd-fetched a lot upgrades.
--+        if (!st.pulled) {
--+            bool fullPull = false;
--+            if (st.size >= 0 && st.size <= FULL_PULL_MAX)
--+                fullPull = true;
--+            else if (size >= LARGE_READ)
--+                fullPull = true;
--+            else if (st.size > 0 && st.size <= PULL_UPGRADE_MAX && st.ddBytes >= PULL_UPGRADE_AT)
--+                fullPull = true;
--+
--+            if (fullPull) {
--+                string remote_escaped(devPath(path));
--+                string local_escaped = local_path_string;
--+                shell_escape_path(remote_escaped);
--+                shell_escape_path(local_escaped);
--+                shared_ptr<mutex> pl = pullMutexFor(path);
--+                lock_guard<mutex> plock(*pl);
--+                // Another opener may have pulled this very file while we
--+                // waited for the per-path lock; reuse it instead of re-pulling.
--+                struct stat l;
--+                bool ready = false;
--+                if (stat(local_path_string.c_str(), &l) == 0) {
--+                    ready = (st.size >= 0) ? (l.st_size == st.size)
--+                                           : (l.st_size > 0);
--+                }
--+                if (!ready) {
--+                    adb_pull(remote_escaped, local_escaped);
--+                    ready = false;
--+                    if (stat(local_path_string.c_str(), &l) == 0) {
--+                        ready = (st.size >= 0) ? (l.st_size == st.size)
--+                                               : (l.st_size > 0);
--+                    }
--+                }
--+                // adb pull replaces the temp file with a new inode, so the
--+                // fd from adb_open is stale; re-open for serving reads.
--+                if (ready && st.pullFd < 0)
--+                    st.pullFd = open(local_path_string.c_str(), O_RDONLY);
--+                // Pull failed (device vanished, I/O error): fall through to dd,
--+                // which serves whatever the device has right now.
--+                st.pulled = ready && st.pullFd >= 0;
--+                {
--+                    lock_guard<mutex> g(roStateLock);
--+                    roState[fi->fh] = st;
--+                }
--+            }
--+        }
--+
--+        if (st.pulled) {
--+            int res = pread(st.pullFd, buf, size, offset);
--+            if (res == -1) res = -errno;
--+            return res;
--+        }
--+
--+        // Cheap path: fetch just the requested range with dd. One adb spawn
--+        // per read, but only the bytes actually wanted cross the wire.
--+        const size_t block_size = 4096;
--+        size_t fetch = (size > MAX_DD_FETCH) ? MAX_DD_FETCH : size;
--+        unsigned long long start_block = (unsigned long long)offset / block_size;
--+        size_t block_offset = (size_t)offset % block_size;
--+        size_t blocks = (block_offset + fetch + block_size - 1) / block_size;
--+
--+        string remote_path(devPath(path));
--+        // Quote the device path for the Android shell, then quote that whole
--+        // script for the Mac shell which launches adb.
--+        string device_quoted = "'";
--+        for (size_t i = 0; i < remote_path.size(); ++i) {
--+            if (remote_path[i] == '\'') device_quoted += "'\\''";
--+            else device_quoted += remote_path[i];
--+        }
--+        device_quoted += "'";
--+        ostringstream script;
--+        script << "dd if=" << device_quoted << " bs=" << block_size
--+               << " skip=" << start_block << " count=" << blocks << " 2>/dev/null";
--+        string script_quoted = "'";
--+        for (size_t i = 0; i < script.str().size(); ++i) {
--+            if (script.str()[i] == '\'') script_quoted += "'\\''";
--+            else script_quoted += script.str()[i];
--+        }
--+        script_quoted += "'";
--+        string command = "adb exec-out sh -c ";
--+        command += script_quoted;
--+
--+        FILE *pipe = popen(command.c_str(), "r");
--+        if (!pipe)
--+            return -errno;
--+        vector<char> chunk(blocks * block_size);
--+        size_t bytes = fread(chunk.data(), 1, chunk.size(), pipe);
--+        int status = pclose(pipe);
--+        if (bytes <= block_offset)
--+            return status == 0 ? 0 : -EIO;
--+        size_t available = bytes - block_offset;
--+        size_t copied = available < fetch ? available : fetch;
--+        memcpy(buf, chunk.data() + block_offset, copied);
--+        {
--+            lock_guard<mutex> g(roStateLock);
--+            map<int, ReadOnlyState>::iterator it = roState.find(fi->fh);
--+            if (it != roState.end())
--+                it->second.ddBytes += (long long)copied;
--+        }
--+        return (int)copied;
--+    }
--+
--     int fd;
--     int res;
--     fd = fi->fh; //open(local_path_string.c_str(), O_RDWR);
--@@ -835,16 +1188,20 @@ static int adb_flush(const char *path, struct fuse_file_info *fi) {
-- 
--     shell_escape_path(path_string);
--     shell_escape_path(local_path_string);
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);
-- 
--     int flags = fi->flags;
--     int fd = fi->fh;
--     cout << "flag is: "<< flags <<"\n";
--     invalidateCache(path_string);
--     if (filePendingWrite[fd]) {
--+        invalidateParentListing(path);
--         filePendingWrite[fd] = false;
---        adb_push(local_path_string, path_string);
--+        adb_push(local_path_string, dev_escaped);
--         adb_shell("sync");
---        if (adbfs_conf.rescan) adb_rescan_file(path_string);
--+        if (adbfs_conf.rescan) adb_rescan_file(dev);
--     }
--     return 0;
-- }
--@@ -861,11 +1218,24 @@ static int adb_release(const char *path, struct fuse_file_info *fi) {
-- 
--     // untouched
--     int fd = fi->fh;
---    filePendingWrite.erase(filePendingWrite.find(fd));
---    close(fd);
---    
--+    map<int, bool>::iterator pending = filePendingWrite.find(fd);
--+    if (pending != filePendingWrite.end())
--+        filePendingWrite.erase(pending);
--+    if (fd >= 0) {
--+        int pullFd = -1;
--+        {
--+            lock_guard<mutex> g(roStateLock);
--+            map<int, ReadOnlyState>::iterator it = roState.find(fd);
--+            if (it != roState.end()) pullFd = it->second.pullFd;
--+            roState.erase(fd);
--+        }
--+        if (pullFd >= 0) close(pullFd);
--+        if (close(fd) == -1)
--+            return -errno;
--+    }
--+
--     // remove local copy
---    unlink(local_path_string.c_str());    
--+    unlink(local_path_string.c_str());
--     return 0;
+-+    SWALLOW(path, 0);
+-     if ((fi->flags & O_ACCMODE) == O_RDONLY) {
+-         if (offset < 0)
+-             return -EINVAL;
+-@@ -1158,6 +1179,7 @@ static int adb_read(const char *path, char *buf, size_t size, off_t offset,
 - }
 - 
--@@ -881,6 +1251,10 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
-- 
--     shell_escape_path(path_string);
-- 
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);
--+
--     bool set_atime = true;
--     bool set_mtime = true;
--     struct timespec atime = ts[0];
--@@ -907,7 +1281,7 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
--         command.append("touch -a -d ");
--         command.append(format_touch_time(atime, touch_gnu_mode));
--         command.append(" '");
---        command.append(path_string);
--+        command.append(dev_escaped);
--         command.append("'");
--         if (set_mtime)
--             command.append(" && ");
--@@ -916,7 +1290,7 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
--         command.append("touch -m -d ");
--         command.append(format_touch_time(mtime, touch_gnu_mode));
--         command.append(" '");
---        command.append(path_string);
--+        command.append(dev_escaped);
--         command.append("'");
--     }
--     cout << command<<"\n";
--@@ -944,7 +1318,11 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
--     }
-- 
--     // If we forgot to mount -o rescan then we can remount and touch to trigger the scan.
---    if (adbfs_conf.rescan) adb_rescan_file(path_string);
--+    if (adbfs_conf.rescan) adb_rescan_file(dev);
--+
--+    // The listing shows mtime; a changed timestamp makes the cached parent
--+    // listing stale.
--+    invalidateParentListing(path);
-- 
--     return 0;
-- }
--@@ -961,23 +1339,27 @@ static int adb_truncate(const char *path, off_t size) {
--     string local_path_string_escaped = local_path_string;
--     shell_escape_path(path_string);
--     shell_escape_path(local_path_string_escaped);
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);
+- static int adb_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+-+    SWALLOW(path, (int)size);
+-     //string path_string;
+-     //string local_path_string;
+-     //path_string.assign(path);
+-@@ -1178,6 +1200,7 @@ static int adb_write(const char *path, const char *buf, size_t size, off_t offse
 - 
 - 
--     queue<string> output;
--     cout << "adb_truncate" << endl;
--     string command = "ls -l -a -d '";
---    command.append(path_string);
--+    command.append(dev_escaped);
--     command.append("'");
--     cout << command << "\n";
--     output = adb_shell(command);
--     vector<string> output_chunk = make_array(output.front());
--     if (output_chunk[0][0] == '/'){
---        adb_pull(path_string,local_path_string_escaped);
--+        adb_pull(dev_escaped,local_path_string_escaped);
--     }
-- 
--     fileTruncated[path_string] = true;
-- 
--     invalidateCache(path_string);
--+    invalidateParentListing(path);
-- 
--     cout << "truncate[path=" << local_path_string << "][size=" << size << "]" << endl;
-- 
--@@ -998,11 +1380,15 @@ static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
-- 
--     shell_escape_path(path_string);
--     shell_escape_path(local_path_string);
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);
-- 
---    adb_push(local_path_string,path_string);
--+    adb_push(local_path_string,dev_escaped);
--     adb_shell("sync");
-- 
--     invalidateCache(path_string);
--+    invalidateParentListing(path);
-- 
--     return 0;
-- }
--@@ -1018,13 +1404,17 @@ static int adb_mkdir(const char *path, mode_t mode) {
+- static int adb_flush(const char *path, struct fuse_file_info *fi) {
+-+    SWALLOW(path, 0);
+-     string path_string;
+-     string local_path_string;
 -     path_string.assign(path);
-- 
--     shell_escape_path(path_string);
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);
-- 
--     string command;
--     command.assign("mkdir '");
---    command.append(path_string);
--+    command.append(dev_escaped);
--     command.append("'");
--     adb_shell(command);
--     invalidateCache(path_string);
--+    invalidateParentListing(path);
--     return 0;
+-@@ -1207,6 +1230,7 @@ static int adb_flush(const char *path, struct fuse_file_info *fi) {
 - }
 - 
--@@ -1044,19 +1434,28 @@ static int adb_rename(const char *from, const char *to) {
--     shell_escape_path(to_string);
+- static int adb_release(const char *path, struct fuse_file_info *fi) {
+-+    SWALLOW(path, 0);
+-     // just like in the other functions
+-     string path_string;
+-     string local_path_string;
+-@@ -1245,6 +1269,7 @@ static int adb_access(const char *path, int mask) {
+- }
 - 
+- static int adb_utimens(const char *path, const struct timespec ts[2]) {
+-+    SWALLOW(path, 0);
+-     string path_string;
+-     path_string.assign(path);
+-     fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
+-@@ -1328,6 +1353,7 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
+- }
 - 
--+    string dev_from = devPath(from);
--+    string dev_to = devPath(to);
--+    string dev_from_escaped = dev_from;
--+    string dev_to_escaped = dev_to;
--+    shell_escape_path(dev_from_escaped);
--+    shell_escape_path(dev_to_escaped);
+- static int adb_truncate(const char *path, off_t size) {
+-+    SWALLOW(path, 0);
+-     string path_string;
+-     string local_path_string;
+-     path_string.assign(path);
+-@@ -1366,7 +1392,14 @@ static int adb_truncate(const char *path, off_t size) {
+-     return truncate(local_path_string.c_str(),size);
+- }
+- 
+-+/* Android has no xattrs; accept sets silently so Finder/cp -p copies don't fail. */
+-+static int adb_setxattr(const char *, const char *, const char *, size_t, int, uint32_t) { return 0; }
+-+static int adb_getxattr(const char *, const char *, char *, size_t, uint32_t) { return -ENOATTR; }
+-+static int adb_listxattr(const char *, char *, size_t) { return 0; }
+-+static int adb_removexattr(const char *, const char *) { return 0; }
 -+
--     string command = "mv '";
---    command.append(from_string);
--+    command.append(dev_from_escaped);
--     command.append("' '");
---    command.append(to_string);
--+    command.append(dev_to_escaped);
--     command.append("'");
--     cout << "Renaming " << from << " to " << to <<"\n";
--     adb_shell(command);
--     if (adbfs_conf.rescan) {
---        adb_rescan_file(from);
---        adb_rescan_file(to);
--+        adb_rescan_file(dev_from);
--+        adb_rescan_file(dev_to);
--     }
--     invalidateCache(string(from));
--     invalidateCache(string(to));
--+    invalidateParentListing(from);
--+    invalidateParentListing(to);
--     return 0;
+- static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
+-+    SWALLOW(path, 0);
+-     string path_string;
+-     string local_path_string;
+-     path_string.assign(path);
+-@@ -1419,6 +1452,7 @@ static int adb_mkdir(const char *path, mode_t mode) {
 - }
 - 
--@@ -1072,14 +1471,17 @@ static int adb_rmdir(const char *path) {
+- static int adb_rename(const char *from, const char *to) {
+-+    if (is_appledouble(from) || is_appledouble(to)) return 0;
+-     string local_from_string,local_to_string = tempDirPath;
 - 
--     shell_escape_path(path_string);
--     shell_escape_path(local_path_string);
---
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);
-- 
--     string command = "rmdir '";
---    command.append(path_string);
--+    command.append(dev_escaped);
--     command.append("'");
--     adb_shell(command);
---    if (adbfs_conf.rescan) adb_rescan_dir_removed(path_string);
--+    if (adbfs_conf.rescan) adb_rescan_dir_removed(dev);
--     invalidateCache(path_string);
--+    invalidateParentListing(path);
-- 
--     //rmdir(local_path_string.c_str());
--     return 0;
--@@ -1097,13 +1499,17 @@ static int adb_unlink(const char *path) {
-- 
--     shell_escape_path(path_string);
--     shell_escape_path(local_path_string);
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);
-- 
--     string command = "rm '";
---    command.append(path_string);
--+    command.append(dev_escaped);
--     command.append("'");
--     adb_shell(command);
---    if (adbfs_conf.rescan) adb_rescan_file(path_string);
--+    if (adbfs_conf.rescan) adb_rescan_file(dev);
--     invalidateCache(path_string);
--+    invalidateParentListing(path);
--     unlink(local_path_string.c_str());
--     return 0;
+-     string from_string = string(from), to_string = string(to);
+-@@ -1488,6 +1522,7 @@ static int adb_rmdir(const char *path) {
 - }
--@@ -1113,6 +1519,9 @@ static int adb_readlink(const char *path, char *buf, size_t size)
--     cout << "adb_readlink" << endl;
--     string path_string(path);
--     shell_escape_path(path_string);
--+    string dev = devPath(path);
--+    string dev_escaped = dev;
--+    shell_escape_path(dev_escaped);
 - 
--     queue<string> output;
-- 
--@@ -1126,7 +1535,7 @@ static int adb_readlink(const char *path, char *buf, size_t size)
--     if (fileData.find(path_string) ==  fileData.end()
-- 	|| fileData[path_string].timestamp + 30 < time(NULL)) {
--         string command = "ls -l -a -d '";
---        command.append(path_string);
--+        command.append(dev_escaped);
--         command.append("'");
--         output = adb_shell(command);
--         if (output.empty())
--@@ -1216,5 +1625,25 @@ int main(int argc, char *argv[])
--     memset(&adbfs_conf, 0, sizeof(adbfs_conf));
--     fuse_opt_parse(&args, &adbfs_conf, adb_opts, NULL);
-- 
--+    // DroidMount: mount <rootdir> as the volume root (default: whole device).
--+    if (adbfs_conf.rootdir) {
--+        devRoot = adbfs_conf.rootdir;
--+        while (devRoot.size() > 1 && devRoot[devRoot.size() - 1] == '/')
--+            devRoot.erase(devRoot.size() - 1);
--+        if (!devRoot.empty() && devRoot[0] != '/')
--+            devRoot = "/" + devRoot;
--+        if (devRoot != "/") {
--+            // /sdcard is a symlink on most phones; `ls -ld` on a symlink would
--+            // look like "no such file" to the rest of the daemon, so resolve
--+            // to the real directory (e.g. /storage/emulated/0).
--+            queue<string> out = adb_shell("readlink -f '" + devRoot + "'");
--+            if (!out.empty() && !out.front().empty() &&
--+                out.front()[0] == '/' && out.front() != devRoot) {
--+                devRoot = out.front();
--+            }
--+        }
--+        cout << "adbfs serving rootdir: " << devRoot << "\n";
--+    }
--+
--     return fuse_main(args.argc, args.argv, &adbfs_oper, NULL);
-- }
+- static int adb_unlink(const char *path) {
+-+    SWALLOW(path, 0);
+-     string path_string;
+-     string local_path_string;
+-     path_string.assign(path);
+-@@ -1614,6 +1649,10 @@ int main(int argc, char *argv[])
+-     adbfs_oper.utimens = adb_utimens;
+-     adbfs_oper.truncate = adb_truncate;
+-     adbfs_oper.mknod = adb_mknod;
+-+    adbfs_oper.setxattr = adb_setxattr;
+-+    adbfs_oper.getxattr = adb_getxattr;
+-+    adbfs_oper.listxattr = adb_listxattr;
+-+    adbfs_oper.removexattr = adb_removexattr;
+-     adbfs_oper.mkdir = adb_mkdir;
+-     adbfs_oper.rename = adb_rename;
+-     adbfs_oper.rmdir = adb_rmdir;
 diff --git a/vendor/adbfs-rootless/adbfs.cpp b/vendor/adbfs-rootless/adbfs.cpp
-index 2edaf54..8dcb217 100644
+index 8dcb217..5fcfebc 100644
 --- a/vendor/adbfs-rootless/adbfs.cpp
 +++ b/vendor/adbfs-rootless/adbfs.cpp
-@@ -514,8 +514,26 @@ bool is_valid_ls_output(const string& file) {
-   return true;
- }
+@@ -1398,6 +1398,13 @@ static int adb_getxattr(const char *, const char *, char *, size_t, uint32_t) {
+ static int adb_listxattr(const char *, char *, size_t) { return 0; }
+ static int adb_removexattr(const char *, const char *) { return 0; }
  
-+/* macOS AppleDouble sidecars ("._name"): Finder writes these next to every copy and
-+   treats failure as error -43. They are useless on Android, so swallow them. */
-+static bool is_appledouble(const char *path) {
-+    const char *b = strrchr(path, '/');
-+    b = b ? b + 1 : path;
-+    return b[0] == '.' && b[1] == '_';
-+}
-+#define SWALLOW(path, ret) if (is_appledouble(path)) return (ret)
-+
- static int adb_getattr(const char *path, struct stat *stbuf)
- {
-+    if (is_appledouble(path)) {
-+        memset(stbuf, 0, sizeof(struct stat));
-+        stbuf->st_mode = S_IFREG | 0644;
-+        stbuf->st_nlink = 1;
-+        stbuf->st_uid = getuid();
-+        stbuf->st_gid = getgid();
-+        stbuf->st_atime = stbuf->st_mtime = stbuf->st_ctime = time(NULL);
-+        return 0;
-+    }
-     cout << "adb_getattr" << endl;
-     int res = 0;
-     struct passwd * foruid;
-@@ -890,6 +908,7 @@ static int adb_statfs(const char *path, struct statvfs *stbuf) {
-  */
- static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
- {
-+    SWALLOW(path, 0);
-     string path_string;
-     string local_path_string;
-     path_string.assign(path);
-@@ -922,6 +941,7 @@ static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
- 
- static int adb_open(const char *path, struct fuse_file_info *fi)
- {
-+    SWALLOW(path, 0);
-     string path_string;
-     string local_path_string;
-     path_string.assign(path);
-@@ -1011,6 +1031,7 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
- static int adb_read(const char *path, char *buf, size_t size, off_t offset,
-     struct fuse_file_info *fi)
- {
-+    SWALLOW(path, 0);
-     if ((fi->flags & O_ACCMODE) == O_RDONLY) {
-         if (offset < 0)
-             return -EINVAL;
-@@ -1158,6 +1179,7 @@ static int adb_read(const char *path, char *buf, size_t size, off_t offset,
- }
- 
- static int adb_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
-+    SWALLOW(path, (int)size);
-     //string path_string;
-     //string local_path_string;
-     //path_string.assign(path);
-@@ -1178,6 +1200,7 @@ static int adb_write(const char *path, const char *buf, size_t size, off_t offse
- 
- 
- static int adb_flush(const char *path, struct fuse_file_info *fi) {
-+    SWALLOW(path, 0);
-     string path_string;
-     string local_path_string;
-     path_string.assign(path);
-@@ -1207,6 +1230,7 @@ static int adb_flush(const char *path, struct fuse_file_info *fi) {
- }
- 
- static int adb_release(const char *path, struct fuse_file_info *fi) {
-+    SWALLOW(path, 0);
-     // just like in the other functions
-     string path_string;
-     string local_path_string;
-@@ -1245,6 +1269,7 @@ static int adb_access(const char *path, int mask) {
- }
- 
- static int adb_utimens(const char *path, const struct timespec ts[2]) {
-+    SWALLOW(path, 0);
-     string path_string;
-     path_string.assign(path);
-     fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
-@@ -1328,6 +1353,7 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
- }
- 
- static int adb_truncate(const char *path, off_t size) {
-+    SWALLOW(path, 0);
-     string path_string;
-     string local_path_string;
-     path_string.assign(path);
-@@ -1366,7 +1392,14 @@ static int adb_truncate(const char *path, off_t size) {
-     return truncate(local_path_string.c_str(),size);
- }
- 
-+/* Android has no xattrs; accept sets silently so Finder/cp -p copies don't fail. */
-+static int adb_setxattr(const char *, const char *, const char *, size_t, int, uint32_t) { return 0; }
-+static int adb_getxattr(const char *, const char *, char *, size_t, uint32_t) { return -ENOATTR; }
-+static int adb_listxattr(const char *, char *, size_t) { return 0; }
-+static int adb_removexattr(const char *, const char *) { return 0; }
++/* Android storage has no real owner/mode/flags; accept these silently so Finder's
++   post-create SETATTR doesn't fail (ENOSYS) and abort the copy before any data is written. */
++static int adb_chmod(const char *, mode_t) { return 0; }
++static int adb_chown(const char *, uid_t, gid_t) { return 0; }
++static int adb_setts(const char *, const struct timespec *) { return 0; }
++static int adb_chflags(const char *, uint32_t) { return 0; }
 +
  static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
-+    SWALLOW(path, 0);
+     SWALLOW(path, 0);
      string path_string;
-     string local_path_string;
-     path_string.assign(path);
-@@ -1419,6 +1452,7 @@ static int adb_mkdir(const char *path, mode_t mode) {
- }
- 
- static int adb_rename(const char *from, const char *to) {
-+    if (is_appledouble(from) || is_appledouble(to)) return 0;
-     string local_from_string,local_to_string = tempDirPath;
- 
-     string from_string = string(from), to_string = string(to);
-@@ -1488,6 +1522,7 @@ static int adb_rmdir(const char *path) {
- }
- 
- static int adb_unlink(const char *path) {
-+    SWALLOW(path, 0);
-     string path_string;
-     string local_path_string;
-     path_string.assign(path);
-@@ -1614,6 +1649,10 @@ int main(int argc, char *argv[])
+@@ -1649,6 +1656,12 @@ int main(int argc, char *argv[])
      adbfs_oper.utimens = adb_utimens;
      adbfs_oper.truncate = adb_truncate;
      adbfs_oper.mknod = adb_mknod;
-+    adbfs_oper.setxattr = adb_setxattr;
-+    adbfs_oper.getxattr = adb_getxattr;
-+    adbfs_oper.listxattr = adb_listxattr;
-+    adbfs_oper.removexattr = adb_removexattr;
-     adbfs_oper.mkdir = adb_mkdir;
-     adbfs_oper.rename = adb_rename;
-     adbfs_oper.rmdir = adb_rmdir;
++    adbfs_oper.chmod = adb_chmod;
++    adbfs_oper.chown = adb_chown;
++    adbfs_oper.setbkuptime = adb_setts;
++    adbfs_oper.setchgtime = adb_setts;
++    adbfs_oper.setcrtime = adb_setts;
++    adbfs_oper.chflags = adb_chflags;
+     adbfs_oper.setxattr = adb_setxattr;
+     adbfs_oper.getxattr = adb_getxattr;
+     adbfs_oper.listxattr = adb_listxattr;

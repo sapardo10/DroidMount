@@ -514,8 +514,26 @@ bool is_valid_ls_output(const string& file) {
   return true;
 }
 
+/* macOS AppleDouble sidecars ("._name"): Finder writes these next to every copy and
+   treats failure as error -43. They are useless on Android, so swallow them. */
+static bool is_appledouble(const char *path) {
+    const char *b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    return b[0] == '.' && b[1] == '_';
+}
+#define SWALLOW(path, ret) if (is_appledouble(path)) return (ret)
+
 static int adb_getattr(const char *path, struct stat *stbuf)
 {
+    if (is_appledouble(path)) {
+        memset(stbuf, 0, sizeof(struct stat));
+        stbuf->st_mode = S_IFREG | 0644;
+        stbuf->st_nlink = 1;
+        stbuf->st_uid = getuid();
+        stbuf->st_gid = getgid();
+        stbuf->st_atime = stbuf->st_mtime = stbuf->st_ctime = time(NULL);
+        return 0;
+    }
     cout << "adb_getattr" << endl;
     int res = 0;
     struct passwd * foruid;
@@ -890,6 +908,7 @@ static int adb_statfs(const char *path, struct statvfs *stbuf) {
  */
 static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
+    SWALLOW(path, 0);
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -922,6 +941,7 @@ static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 
 static int adb_open(const char *path, struct fuse_file_info *fi)
 {
+    SWALLOW(path, 0);
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1011,6 +1031,7 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
 static int adb_read(const char *path, char *buf, size_t size, off_t offset,
     struct fuse_file_info *fi)
 {
+    SWALLOW(path, 0);
     if ((fi->flags & O_ACCMODE) == O_RDONLY) {
         if (offset < 0)
             return -EINVAL;
@@ -1158,6 +1179,7 @@ static int adb_read(const char *path, char *buf, size_t size, off_t offset,
 }
 
 static int adb_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+    SWALLOW(path, (int)size);
     //string path_string;
     //string local_path_string;
     //path_string.assign(path);
@@ -1178,6 +1200,7 @@ static int adb_write(const char *path, const char *buf, size_t size, off_t offse
 
 
 static int adb_flush(const char *path, struct fuse_file_info *fi) {
+    SWALLOW(path, 0);
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1207,6 +1230,7 @@ static int adb_flush(const char *path, struct fuse_file_info *fi) {
 }
 
 static int adb_release(const char *path, struct fuse_file_info *fi) {
+    SWALLOW(path, 0);
     // just like in the other functions
     string path_string;
     string local_path_string;
@@ -1245,6 +1269,7 @@ static int adb_access(const char *path, int mask) {
 }
 
 static int adb_utimens(const char *path, const struct timespec ts[2]) {
+    SWALLOW(path, 0);
     string path_string;
     path_string.assign(path);
     fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
@@ -1328,6 +1353,7 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
 }
 
 static int adb_truncate(const char *path, off_t size) {
+    SWALLOW(path, 0);
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1366,7 +1392,14 @@ static int adb_truncate(const char *path, off_t size) {
     return truncate(local_path_string.c_str(),size);
 }
 
+/* Android has no xattrs; accept sets silently so Finder/cp -p copies don't fail. */
+static int adb_setxattr(const char *, const char *, const char *, size_t, int, uint32_t) { return 0; }
+static int adb_getxattr(const char *, const char *, char *, size_t, uint32_t) { return -ENOATTR; }
+static int adb_listxattr(const char *, char *, size_t) { return 0; }
+static int adb_removexattr(const char *, const char *) { return 0; }
+
 static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
+    SWALLOW(path, 0);
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1419,6 +1452,7 @@ static int adb_mkdir(const char *path, mode_t mode) {
 }
 
 static int adb_rename(const char *from, const char *to) {
+    if (is_appledouble(from) || is_appledouble(to)) return 0;
     string local_from_string,local_to_string = tempDirPath;
 
     string from_string = string(from), to_string = string(to);
@@ -1488,6 +1522,7 @@ static int adb_rmdir(const char *path) {
 }
 
 static int adb_unlink(const char *path) {
+    SWALLOW(path, 0);
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1614,6 +1649,10 @@ int main(int argc, char *argv[])
     adbfs_oper.utimens = adb_utimens;
     adbfs_oper.truncate = adb_truncate;
     adbfs_oper.mknod = adb_mknod;
+    adbfs_oper.setxattr = adb_setxattr;
+    adbfs_oper.getxattr = adb_getxattr;
+    adbfs_oper.listxattr = adb_listxattr;
+    adbfs_oper.removexattr = adb_removexattr;
     adbfs_oper.mkdir = adb_mkdir;
     adbfs_oper.rename = adb_rename;
     adbfs_oper.rmdir = adb_rmdir;

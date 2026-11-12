@@ -117,6 +117,11 @@ static const char TOUCH_BUSYBOX_GNU_DATE_ERR_MSG[] = "touch: invalid date '@";
 
 string tempDirPath;
 map<string,fileCache> fileData;
+// DroidMount: FUSE runs ops on several threads; the stat cache and the device must
+// change atomically, or a getattr `ls` racing a create's `push` caches "no such file"
+// and Finder aborts the copy with -43.
+static std::recursive_mutex metaLock;
+#define META_LOCK std::lock_guard<std::recursive_mutex> _metaGuard(metaLock)
 void invalidateCache(const string& path) {
     cout << "invalidate cache " << path << endl;
     map<string, fileCache>::iterator it = fileData.find(path);
@@ -525,6 +530,7 @@ static bool is_appledouble(const char *path) {
 
 static int adb_getattr(const char *path, struct stat *stbuf)
 {
+    META_LOCK;
     if (is_appledouble(path)) {
         memset(stbuf, 0, sizeof(struct stat));
         stbuf->st_mode = S_IFREG | 0644;
@@ -564,6 +570,11 @@ static int adb_getattr(const char *path, struct stat *stbuf)
             fileData[path_string].statOutput.erase();
         } else {
             output_chunk = make_array(output.front());
+            if (!is_valid_ls_output(output_chunk[0])) {
+                // never cache "no such file": a create may be about to land
+                fileData.erase(path_string);
+                return -ENOENT;
+            }
             fileData[path_string].statOutput = output.front();
         }
         fileData[path_string].timestamp = time(NULL);
@@ -704,6 +715,7 @@ size_t find_nth(int n, const string& substr, const string& corpus) {
 static int adb_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     off_t offset, struct fuse_file_info *fi)
 {
+    META_LOCK;
     (void) offset;
     (void) fi;
     string path_string;
@@ -908,6 +920,7 @@ static int adb_statfs(const char *path, struct statvfs *stbuf) {
  */
 static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
+    META_LOCK;
     SWALLOW(path, 0);
     string path_string;
     string local_path_string;
@@ -1200,6 +1213,7 @@ static int adb_write(const char *path, const char *buf, size_t size, off_t offse
 
 
 static int adb_flush(const char *path, struct fuse_file_info *fi) {
+    META_LOCK;
     SWALLOW(path, 0);
     string path_string;
     string local_path_string;
@@ -1269,6 +1283,7 @@ static int adb_access(const char *path, int mask) {
 }
 
 static int adb_utimens(const char *path, const struct timespec ts[2]) {
+    META_LOCK;
     SWALLOW(path, 0);
     string path_string;
     path_string.assign(path);
@@ -1353,6 +1368,7 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
 }
 
 static int adb_truncate(const char *path, off_t size) {
+    META_LOCK;
     SWALLOW(path, 0);
     string path_string;
     string local_path_string;
@@ -1406,6 +1422,7 @@ static int adb_setts(const char *, const struct timespec *) { return 0; }
 static int adb_chflags(const char *, uint32_t) { return 0; }
 
 static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
+    META_LOCK;
     SWALLOW(path, 0);
     string path_string;
     string local_path_string;
@@ -1434,6 +1451,7 @@ static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
 }
 
 static int adb_mkdir(const char *path, mode_t mode) {
+    META_LOCK;
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1459,6 +1477,7 @@ static int adb_mkdir(const char *path, mode_t mode) {
 }
 
 static int adb_rename(const char *from, const char *to) {
+    META_LOCK;
     if (is_appledouble(from) || is_appledouble(to)) return 0;
     string local_from_string,local_to_string = tempDirPath;
 
@@ -1501,6 +1520,7 @@ static int adb_rename(const char *from, const char *to) {
 }
 
 static int adb_rmdir(const char *path) {
+    META_LOCK;
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1529,6 +1549,7 @@ static int adb_rmdir(const char *path) {
 }
 
 static int adb_unlink(const char *path) {
+    META_LOCK;
     SWALLOW(path, 0);
     string path_string;
     string local_path_string;

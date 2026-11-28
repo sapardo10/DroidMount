@@ -65,12 +65,23 @@ Toolchain: Go 1.26 (only for the Plan-B fallback), Xcode CLT (swiftc), `brew ins
 
 ## Modifying the vendored daemon
 
-`vendor/adbfs-rootless/adbfs.cpp` is edited in place (it's a clone). After changes:
+`vendor/adbfs-rootless/adbfs.cpp` is edited in place. It is plain tracked files (no nested
+`.git`), so `git -C vendor/adbfs-rootless diff` diffs the OUTER repo: never use it. Pristine
+upstream is the file in commit `636377f` (blob `018e535`). After changes, regenerate the
+patch via a temp file and verify the round-trip:
 ```bash
-git -C vendor/adbfs-rootless diff > patches/adbfs-rootless-fuse-t.patch   # keep the patch current
+B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp \
+  && (cd vendor/adbfs-rootless && diff -u --label a/adbfs.cpp --label b/adbfs.cpp $B/orig.cpp adbfs.cpp) > $B/p.patch \
+  ; cp $B/orig.cpp $B/adbfs.cpp && patch -s $B/adbfs.cpp < $B/p.patch \
+  && cmp $B/adbfs.cpp vendor/adbfs-rootless/adbfs.cpp && mv $B/p.patch patches/adbfs-rootless-fuse-t.patch
 ./build.sh && ./app/build_app.sh                                          # rebuild daemon + app
 ```
 Upstream pin: commit `277c088`. FUSE op registration is in `main()`.
+
+Finder compatibility no-ops: `._*` AppleDouble sidecars created through the mount are
+swallowed (kept only in an in-memory set as fake 0-byte files; unlink/rename of those is a
+no-op); real `._*` files already on the phone behave normally. chmod/chown/chflags/set*time
+and setxattr/removexattr succeed as no-ops (Android has no owners/modes/xattrs).
 
 ## App source (`app/Sources/`)
 

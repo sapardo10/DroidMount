@@ -85,6 +85,7 @@
 #include <grp.h>
 #include <mutex>
 #include <memory>
+#include <set>
 
 void handler(int sig) {
   void *array[10];
@@ -117,14 +118,30 @@ static const char TOUCH_BUSYBOX_GNU_DATE_ERR_MSG[] = "touch: invalid date '@";
 
 string tempDirPath;
 map<string,fileCache> fileData;
+// DroidMount: FUSE runs ops on several threads; the stat cache and the device must
+// change atomically, or a getattr `ls` racing a create's `push` caches "no such file"
+// and Finder aborts the copy with -43.
+static std::recursive_mutex metaLock;
+#define META_LOCK std::lock_guard<std::recursive_mutex> _metaGuard(metaLock)
+void shell_escape_path(string &path);
+// fileData key for a FUSE path (shell-escaped). getattr/readdir/open/readlink store
+// under it; invalidateCache takes the raw FUSE path and maps it the same way.
+static string cacheKey(const string& fusePath) {
+    string k = fusePath;
+    shell_escape_path(k);
+    return k;
+}
 void invalidateCache(const string& path) {
     cout << "invalidate cache " << path << endl;
-    map<string, fileCache>::iterator it = fileData.find(path);
+    META_LOCK;
+    map<string, fileCache>::iterator it = fileData.find(cacheKey(path));
     if (it != fileData.end())
         fileData.erase(it);
 }
 
 map<int,bool> filePendingWrite;
+// Own small lock (not META_LOCK) so per-chunk writes never wait on a getattr's ls.
+static std::mutex pendingLock;
 map<string,bool> fileTruncated;
 bool touch_gnu_mode = true;
 
@@ -514,17 +531,53 @@ bool is_valid_ls_output(const string& file) {
   return true;
 }
 
+/* macOS AppleDouble sidecars ("._name"): Finder writes these next to every copy and
+   treats failure as error -43. They are useless on Android, so swallow the ones
+   created through this mount: they live only in appledoubleFakes (guarded by
+   metaLock) as fake 0-byte files. Real "._" files already on the phone are not in
+   the set and behave like any other file. */
+static set<string> appledoubleFakes;
+static bool is_appledouble(const char *path) {
+    const char *b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    return b[0] == '.' && b[1] == '_';
+}
+static bool is_swallowed(const char *path) {
+    if (!is_appledouble(path)) return false;
+    META_LOCK;
+    return appledoubleFakes.count(path) != 0;
+}
+// create/mknod of a "._" path: record it as a fake instead of writing to the phone.
+static bool swallow_new(const char *path) {
+    if (!is_appledouble(path)) return false;
+    META_LOCK;
+    appledoubleFakes.insert(path);
+    return true;
+}
+#define SWALLOW(path, ret) if (is_swallowed(path)) return (ret)
+// fi->fh of an open fake sidecar. fd ops check it, not the set: the fake may leave
+// the set (unlink/rename) while still open, and fh 0 would hit a real fd.
+#define FAKE_FH ((uint64_t)-1)
+
 static int adb_getattr(const char *path, struct stat *stbuf)
 {
+    META_LOCK;
+    if (is_swallowed(path)) {
+        memset(stbuf, 0, sizeof(struct stat));
+        stbuf->st_mode = S_IFREG | 0644;
+        stbuf->st_nlink = 1;
+        stbuf->st_uid = getuid();
+        stbuf->st_gid = getgid();
+        stbuf->st_atime = stbuf->st_mtime = stbuf->st_ctime = time(NULL);
+        return 0;
+    }
     cout << "adb_getattr" << endl;
     int res = 0;
     struct passwd * foruid;
     struct group * forgid;
     memset(stbuf, 0, sizeof(struct stat));
     queue<string> output;
-    string path_string;
-    path_string.assign(path);
-    shell_escape_path(path_string);   // cache key: FUSE path
+    string path_string = cacheKey(path);   // cache key: FUSE path
     string dev = devPath(path);
     shell_escape_path(dev);           // device command: full device path
     // TODO /caching?
@@ -546,6 +599,11 @@ static int adb_getattr(const char *path, struct stat *stbuf)
             fileData[path_string].statOutput.erase();
         } else {
             output_chunk = make_array(output.front());
+            if (!is_valid_ls_output(output_chunk[0])) {
+                // never cache "no such file": a create may be about to land
+                fileData.erase(path_string);
+                return -ENOENT;
+            }
             fileData[path_string].statOutput = output.front();
         }
         fileData[path_string].timestamp = time(NULL);
@@ -686,6 +744,7 @@ size_t find_nth(int n, const string& substr, const string& corpus) {
 static int adb_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     off_t offset, struct fuse_file_info *fi)
 {
+    META_LOCK;
     (void) offset;
     (void) fi;
     string path_string;
@@ -694,9 +753,7 @@ static int adb_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     local_path_string = tempDirPath;
     string_replacer(path_string,"/","-");
     local_path_string.append(path_string);
-    path_string.assign(path);
-
-    shell_escape_path(path_string);   // cache key: FUSE path
+    path_string = cacheKey(path);     // cache key: FUSE path
     string dev = devPath(path);
     string dev_escaped = dev;
     shell_escape_path(dev_escaped);   // device command: full device path
@@ -890,6 +947,8 @@ static int adb_statfs(const char *path, struct statvfs *stbuf) {
  */
 static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
+    META_LOCK;
+    if (swallow_new(path)) { fi->fh = FAKE_FH; return 0; }
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -905,7 +964,10 @@ static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
     if (fd == -1)
         return -errno;
     fi->fh = fd;
-    filePendingWrite[fd] = true;
+    {
+        lock_guard<mutex> g(pendingLock);
+        filePendingWrite[fd] = true;
+    }
 
     // Make the file exist on the device now (empty); flush will push contents.
     shell_escape_path(path_string);
@@ -914,7 +976,7 @@ static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
     shell_escape_path(dev);
     adb_push(local_path_string, dev);
     adb_shell("sync");
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
 
     return 0;
@@ -922,6 +984,7 @@ static int adb_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 
 static int adb_open(const char *path, struct fuse_file_info *fi)
 {
+    if (is_swallowed(path)) { fi->fh = FAKE_FH; return 0; }
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -940,7 +1003,13 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
     shell_escape_path(dev_escaped);
 
     cout << "-- adb_open --" << path_string << " " << local_path_string << "\n";
-    if (!fileTruncated[path_string]){
+    bool truncated;
+    {
+        META_LOCK;
+        truncated = fileTruncated[path_string];
+        if (truncated) fileTruncated[path_string] = false;
+    }
+    if (!truncated){
         queue<string> output;
         string command = "ls -l -a -d '";
         command.append(dev_escaped);
@@ -952,6 +1021,7 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
         // Write opens always verify against the device (they pull current
         // content into the temp file).
         if ((fi->flags & O_ACCMODE) == O_RDONLY) {
+            META_LOCK;
             map<string,fileCache>::iterator it = fileData.find(path_string);
             if (it != fileData.end() && !it->second.statOutput.empty()
                 && it->second.timestamp + 30 >= time(NULL)) {
@@ -997,8 +1067,6 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
             fi->direct_io = 1;
             return 0;
         }
-    } else {
-        fileTruncated[path_string] = false;
     }
 
     fi->fh = open(filehandle_path.c_str(), fi->flags);
@@ -1011,6 +1079,7 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
 static int adb_read(const char *path, char *buf, size_t size, off_t offset,
     struct fuse_file_info *fi)
 {
+    if (fi->fh == FAKE_FH) return 0;
     if ((fi->flags & O_ACCMODE) == O_RDONLY) {
         if (offset < 0)
             return -EINVAL;
@@ -1158,6 +1227,7 @@ static int adb_read(const char *path, char *buf, size_t size, off_t offset,
 }
 
 static int adb_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+    if (fi->fh == FAKE_FH) return (int)size;
     //string path_string;
     //string local_path_string;
     //path_string.assign(path);
@@ -1165,7 +1235,10 @@ static int adb_write(const char *path, const char *buf, size_t size, off_t offse
 
     int fd = fi->fh; //open(local_path_string.c_str(), O_CREAT|O_RDWR|O_TRUNC);
 
-    filePendingWrite[fd] = true;
+    {
+        lock_guard<mutex> g(pendingLock);
+        filePendingWrite[fd] = true;
+    }
 
     int res = pwrite(fd, buf, size, offset);
     //close(fd);
@@ -1178,6 +1251,7 @@ static int adb_write(const char *path, const char *buf, size_t size, off_t offse
 
 
 static int adb_flush(const char *path, struct fuse_file_info *fi) {
+    if (fi->fh == FAKE_FH) return 0;
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1195,18 +1269,40 @@ static int adb_flush(const char *path, struct fuse_file_info *fi) {
     int flags = fi->flags;
     int fd = fi->fh;
     cout << "flag is: "<< flags <<"\n";
-    invalidateCache(path_string);
-    if (filePendingWrite[fd]) {
-        invalidateParentListing(path);
-        filePendingWrite[fd] = false;
-        adb_push(local_path_string, dev_escaped);
-        adb_shell("sync");
+    // META_LOCK only around the cache/pending-map changes, never across the push:
+    // getattr/readdir must not stall for the length of a large transfer.
+    bool pending = false;
+    {
+        META_LOCK;
+        invalidateCache(string(path));
+        {
+            lock_guard<mutex> g(pendingLock);
+            map<int, bool>::iterator it = filePendingWrite.find(fd);
+            if (it != filePendingWrite.end() && it->second) {
+                pending = true;
+                it->second = false;
+            }
+        }
+        if (pending) invalidateParentListing(path);
+    }
+    if (pending) {
+        {
+            shared_ptr<mutex> pl = pullMutexFor(path);
+            lock_guard<mutex> plock(*pl);
+            adb_push(local_path_string, dev_escaped);
+            adb_shell("sync");
+        }
         if (adbfs_conf.rescan) adb_rescan_file(dev);
+        // A getattr during the push may have cached a partial size.
+        META_LOCK;
+        invalidateCache(string(path));
+        invalidateParentListing(path);
     }
     return 0;
 }
 
 static int adb_release(const char *path, struct fuse_file_info *fi) {
+    if (fi->fh == FAKE_FH) return 0;
     // just like in the other functions
     string path_string;
     string local_path_string;
@@ -1218,9 +1314,12 @@ static int adb_release(const char *path, struct fuse_file_info *fi) {
 
     // untouched
     int fd = fi->fh;
-    map<int, bool>::iterator pending = filePendingWrite.find(fd);
-    if (pending != filePendingWrite.end())
-        filePendingWrite.erase(pending);
+    {
+        lock_guard<mutex> g(pendingLock);
+        map<int, bool>::iterator pending = filePendingWrite.find(fd);
+        if (pending != filePendingWrite.end())
+            filePendingWrite.erase(pending);
+    }
     if (fd >= 0) {
         int pullFd = -1;
         {
@@ -1245,9 +1344,16 @@ static int adb_access(const char *path, int mask) {
 }
 
 static int adb_utimens(const char *path, const struct timespec ts[2]) {
+    META_LOCK;
+    SWALLOW(path, 0);
+    // A "._" name not in the fake set may be a fake dropped while open; `touch`
+    // would then create a real file on the phone. Only touch "._" files that exist.
+    if (is_appledouble(path)) {
+        struct stat st;
+        if (adb_getattr(path, &st) != 0) return 0;
+    }
     string path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
 
     shell_escape_path(path_string);
 
@@ -1328,10 +1434,10 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
 }
 
 static int adb_truncate(const char *path, off_t size) {
+    SWALLOW(path, 0);
     string path_string;
     string local_path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
     local_path_string = tempDirPath;
     string_replacer(path_string,"/","-");
     local_path_string.append(path_string);
@@ -1350,23 +1456,49 @@ static int adb_truncate(const char *path, off_t size) {
     command.append(dev_escaped);
     command.append("'");
     cout << command << "\n";
-    output = adb_shell(command);
-    vector<string> output_chunk = make_array(output.front());
-    if (output_chunk[0][0] == '/'){
-        adb_pull(dev_escaped,local_path_string_escaped);
+    // Per-path mutex (not META_LOCK) serializes the pull + local truncate against
+    // other pulls/pushes of this file without blocking metadata ops.
+    int res;
+    {
+        shared_ptr<mutex> pl = pullMutexFor(path);
+        lock_guard<mutex> plock(*pl);
+        output = adb_shell(command);
+        if (output.empty()) return -EIO;
+        vector<string> output_chunk = make_array(output.front());
+        if (output_chunk[0][0] == '/'){
+            adb_pull(dev_escaped,local_path_string_escaped);
+        }
+        cout << "truncate[path=" << local_path_string << "][size=" << size << "]" << endl;
+        res = truncate(local_path_string.c_str(),size);
+        if (res == -1) res = -errno;
     }
 
-    fileTruncated[path_string] = true;
+    {
+        META_LOCK;
+        fileTruncated[path_string] = true;
+        invalidateCache(string(path));
+        invalidateParentListing(path);
+    }
 
-    invalidateCache(path_string);
-    invalidateParentListing(path);
-
-    cout << "truncate[path=" << local_path_string << "][size=" << size << "]" << endl;
-
-    return truncate(local_path_string.c_str(),size);
+    return res;
 }
 
+/* Android has no xattrs; accept sets silently so Finder/cp -p copies don't fail. */
+static int adb_setxattr(const char *, const char *, const char *, size_t, int, uint32_t) { return 0; }
+static int adb_getxattr(const char *, const char *, char *, size_t, uint32_t) { return -ENOATTR; }
+static int adb_listxattr(const char *, char *, size_t) { return 0; }
+static int adb_removexattr(const char *, const char *) { return 0; }
+
+/* Android storage has no real owner/mode/flags; accept these silently so Finder's
+   post-create SETATTR doesn't fail (ENOSYS) and abort the copy before any data is written. */
+static int adb_chmod(const char *, mode_t) { return 0; }
+static int adb_chown(const char *, uid_t, gid_t) { return 0; }
+static int adb_setts(const char *, const struct timespec *) { return 0; }
+static int adb_chflags(const char *, uint32_t) { return 0; }
+
 static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
+    META_LOCK;
+    if (swallow_new(path)) return 0;
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1387,17 +1519,17 @@ static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
     adb_push(local_path_string,dev_escaped);
     adb_shell("sync");
 
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
 
     return 0;
 }
 
 static int adb_mkdir(const char *path, mode_t mode) {
+    META_LOCK;
     string path_string;
     string local_path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
     local_path_string = tempDirPath;
     string_replacer(path_string,"/","-");
     local_path_string.append(path_string);
@@ -1413,12 +1545,21 @@ static int adb_mkdir(const char *path, mode_t mode) {
     command.append(dev_escaped);
     command.append("'");
     adb_shell(command);
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
     return 0;
 }
 
 static int adb_rename(const char *from, const char *to) {
+    META_LOCK;
+    if (is_swallowed(from)) {
+        // Fake sidecar: nothing on the phone to move; the fake follows the rename.
+        appledoubleFakes.erase(from);
+        if (is_appledouble(to)) appledoubleFakes.insert(to);
+        return 0;
+    }
+    // A real file now takes this name on the phone.
+    appledoubleFakes.erase(to);
     string local_from_string,local_to_string = tempDirPath;
 
     string from_string = string(from), to_string = string(to);
@@ -1460,10 +1601,10 @@ static int adb_rename(const char *from, const char *to) {
 }
 
 static int adb_rmdir(const char *path) {
+    META_LOCK;
     string path_string;
     string local_path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
     local_path_string = tempDirPath;
     string_replacer(path_string,"/","-");
     local_path_string.append(path_string);
@@ -1480,7 +1621,7 @@ static int adb_rmdir(const char *path) {
     command.append("'");
     adb_shell(command);
     if (adbfs_conf.rescan) adb_rescan_dir_removed(dev);
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
 
     //rmdir(local_path_string.c_str());
@@ -1488,10 +1629,14 @@ static int adb_rmdir(const char *path) {
 }
 
 static int adb_unlink(const char *path) {
+    META_LOCK;
+    if (is_swallowed(path)) {
+        appledoubleFakes.erase(path);
+        return 0;
+    }
     string path_string;
     string local_path_string;
     path_string.assign(path);
-    fileData[path_string].timestamp = fileData[path_string].timestamp + 50;
     local_path_string = tempDirPath;
     string_replacer(path_string,"/","-");
     local_path_string.append(path_string);
@@ -1508,7 +1653,7 @@ static int adb_unlink(const char *path) {
     command.append("'");
     adb_shell(command);
     if (adbfs_conf.rescan) adb_rescan_file(dev);
-    invalidateCache(path_string);
+    invalidateCache(string(path));
     invalidateParentListing(path);
     unlink(local_path_string.c_str());
     return 0;
@@ -1517,8 +1662,7 @@ static int adb_unlink(const char *path) {
 static int adb_readlink(const char *path, char *buf, size_t size)
 {
     cout << "adb_readlink" << endl;
-    string path_string(path);
-    shell_escape_path(path_string);
+    string path_string = cacheKey(path);
     string dev = devPath(path);
     string dev_escaped = dev;
     shell_escape_path(dev_escaped);
@@ -1532,8 +1676,16 @@ static int adb_readlink(const char *path, char *buf, size_t size)
             num_slashes++;
     if (num_slashes >= 1) num_slashes--;
 
-    if (fileData.find(path_string) ==  fileData.end()
-	|| fileData[path_string].timestamp + 30 < time(NULL)) {
+    // fileData under META_LOCK, never held across the adb call.
+    string res;
+    bool fresh;
+    {
+        META_LOCK;
+        map<string,fileCache>::iterator it = fileData.find(path_string);
+        fresh = it != fileData.end() && it->second.timestamp + 30 >= time(NULL);
+        if (fresh) res = it->second.statOutput;
+    }
+    if (!fresh) {
         string command = "ls -l -a -d '";
         command.append(dev_escaped);
         command.append("'");
@@ -1546,15 +1698,16 @@ static int adb_readlink(const char *path, char *buf, size_t size)
            (!output.front().compare(output.front().length() - sizeof(PERMISSION_ERR_MSG) + 1,
                                     sizeof(PERMISSION_ERR_MSG) - 1, PERMISSION_ERR_MSG)))
         {
-            fileData[path_string].statOutput.erase();
+            res.erase();
         } else {
-            fileData[path_string].statOutput = output.front();
+            res = output.front();
         }
+        META_LOCK;
+        fileData[path_string].statOutput = res;
         fileData[path_string].timestamp = time(NULL);
     } else{
         cout << "from cache " << path << "\n";
     }
-    string &res = fileData[path_string].statOutput;
     if (res.empty()) {
         // file exists, but no info available
         return -EINVAL;
@@ -1614,6 +1767,16 @@ int main(int argc, char *argv[])
     adbfs_oper.utimens = adb_utimens;
     adbfs_oper.truncate = adb_truncate;
     adbfs_oper.mknod = adb_mknod;
+    adbfs_oper.chmod = adb_chmod;
+    adbfs_oper.chown = adb_chown;
+    adbfs_oper.setbkuptime = adb_setts;
+    adbfs_oper.setchgtime = adb_setts;
+    adbfs_oper.setcrtime = adb_setts;
+    adbfs_oper.chflags = adb_chflags;
+    adbfs_oper.setxattr = adb_setxattr;
+    adbfs_oper.getxattr = adb_getxattr;
+    adbfs_oper.listxattr = adb_listxattr;
+    adbfs_oper.removexattr = adb_removexattr;
     adbfs_oper.mkdir = adb_mkdir;
     adbfs_oper.rename = adb_rename;
     adbfs_oper.rmdir = adb_rmdir;

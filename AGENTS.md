@@ -134,15 +134,20 @@ Toolchain: Go 1.26 (only for the Plan-B fallback), Xcode CLT (swiftc), `brew ins
 submodule). The committed version already contains our changes (pure upstream lives in
 the initial commit `636377f`); `patches/adbfs-rootless-fuse-t.patch` is the cumulative
 diff of the patched file vs that upstream blob, so it still applies to a fresh clone of
-upstream. After changes, regenerate the patch against the upstream blob (relative paths)
-and verify the round-trip:
+upstream. After changes, regenerate the patch against the upstream blob (`018e535`) via a
+temp file, verify the round-trip, then move it into place. Never use
+`git -C vendor/adbfs-rootless diff` (no nested `.git`: it diffs the outer repo):
 ```bash
-git diff --relative=vendor/adbfs-rootless 636377f -- vendor/adbfs-rootless/adbfs.cpp > patches/adbfs-rootless-fuse-t.patch
-B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/adbfs.cpp \
-  && patch -s $B/adbfs.cpp < patches/adbfs-rootless-fuse-t.patch \
-  && diff $B/adbfs.cpp vendor/adbfs-rootless/adbfs.cpp   # must be empty
+B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp \
+  && (cd vendor/adbfs-rootless && diff -u --label a/adbfs.cpp --label b/adbfs.cpp $B/orig.cpp adbfs.cpp) > $B/p.patch \
+  ; cp $B/orig.cpp $B/adbfs.cpp && patch -s $B/adbfs.cpp < $B/p.patch \
+  && cmp $B/adbfs.cpp vendor/adbfs-rootless/adbfs.cpp && mv $B/p.patch patches/adbfs-rootless-fuse-t.patch
 ./build.sh && ./app/build_app.sh                                          # rebuild daemon + app
 ```
+Finder compatibility no-ops: `._*` AppleDouble sidecars created through the mount are
+swallowed (in-memory set of fake 0-byte files; unlink/rename of those is a no-op); real
+`._*` files already on the phone behave normally. chmod/chown/chflags/set*time and
+setxattr/removexattr succeed as no-ops.
 Upstream pin: commit `277c088` (as committed in the outer repo's initial commit `636377f`).
 FUSE op registration is in `main()`.
 

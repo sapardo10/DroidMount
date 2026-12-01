@@ -76,6 +76,13 @@ if args.count == 2 && args[1] == "--selftest" {
     check(MenuText.cleanModel("Galaxy S25\n") == "Galaxy S25", "model trimmed")
     check(DeviceMonitor.parse("List of devices attached\nSER111 device usb:1 model:SM_S931B\n").first?.serial == "SER111", "parse serial")
     check(DeviceMonitor.parse("SER111 device usb:1\n").first?.model == "Android phone", "parse fallback")
+    // DM-11: adb resolver (system first, then bundled).
+    let present: Set<String> = ["/opt/homebrew/bin/adb", "/app/Resources/adb"]
+    let ex: (String) -> Bool = { present.contains($0) }
+    check(SetupCheck.resolveAdb(system: ["/x/adb", "/opt/homebrew/bin/adb"], bundled: "/app/Resources/adb", isExecutable: ex) == "/opt/homebrew/bin/adb", "system adb preferred")
+    check(SetupCheck.resolveAdb(system: ["/x/adb"], bundled: "/app/Resources/adb", isExecutable: ex) == "/app/Resources/adb", "bundled adb fallback")
+    check(SetupCheck.resolveAdb(system: ["/x/adb"], bundled: "/y/adb", isExecutable: ex) == nil, "none found")
+    check(SetupCheck.resolveAdb(system: [], bundled: nil, isExecutable: ex) == nil, "no bundled")
     print(bad == 0 ? "selftest OK" : "selftest FAILED")
     exit(bad == 0 ? 0 : 1)
 }

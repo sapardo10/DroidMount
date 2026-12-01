@@ -534,9 +534,12 @@ bool is_valid_ls_output(const string& file) {
 /* macOS AppleDouble sidecars ("._name"): Finder writes these next to every copy and
    treats failure as error -43. They are useless on Android, so swallow the ones
    created through this mount: they live only in appledoubleFakes (guarded by
-   metaLock) as fake 0-byte files. Real "._" files already on the phone are not in
-   the set and behave like any other file. */
-static set<string> appledoubleFakes;
+   metaLock) as in-memory files. macOS keeps xattrs on this NFS mount in them, so
+   their bytes are kept (until unlink/unmount; never on the phone): a 0-byte sidecar
+   makes listxattr/getxattr fail and `cp` reports it. Real "._" files already on the
+   phone are not in the map and behave like any other file. */
+static map<string, string> appledoubleFakes;
+static const size_t FAKE_MAX = 1 << 20;  // per-sidecar cap; bytes past it are dropped
 static bool is_appledouble(const char *path) {
     const char *b = strrchr(path, '/');
     b = b ? b + 1 : path;
@@ -551,7 +554,7 @@ static bool is_swallowed(const char *path) {
 static bool swallow_new(const char *path) {
     if (!is_appledouble(path)) return false;
     META_LOCK;
-    appledoubleFakes.insert(path);
+    appledoubleFakes.emplace(path, string());
     return true;
 }
 #define SWALLOW(path, ret) if (is_swallowed(path)) return (ret)
@@ -566,9 +569,20 @@ static int adb_getattr(const char *path, struct stat *stbuf)
         memset(stbuf, 0, sizeof(struct stat));
         stbuf->st_mode = S_IFREG | 0644;
         stbuf->st_nlink = 1;
+        stbuf->st_size = appledoubleFakes[path].size();
         stbuf->st_uid = getuid();
         stbuf->st_gid = getgid();
         stbuf->st_atime = stbuf->st_mtime = stbuf->st_ctime = time(NULL);
+        // macOS setxattr over NFS stores xattrs in this "._" file and rejects it
+        // (EPERM) unless its owner matches the data file's: report that owner.
+        string data(path);
+        size_t b = data.rfind('/') + 1;
+        data.erase(b, 2);
+        struct stat dst;
+        if (adb_getattr(data.c_str(), &dst) == 0) {
+            stbuf->st_uid = dst.st_uid;
+            stbuf->st_gid = dst.st_gid;
+        }
         return 0;
     }
     cout << "adb_getattr" << endl;
@@ -1083,7 +1097,14 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
 static int adb_read(const char *path, char *buf, size_t size, off_t offset,
     struct fuse_file_info *fi)
 {
-    if (fi->fh == FAKE_FH) return 0;
+    if (fi->fh == FAKE_FH) {
+        META_LOCK;
+        auto it = appledoubleFakes.find(path);
+        if (it == appledoubleFakes.end() || offset >= (off_t)it->second.size()) return 0;
+        size_t n = min(size, it->second.size() - (size_t)offset);
+        memcpy(buf, it->second.data() + offset, n);
+        return (int)n;
+    }
     if ((fi->flags & O_ACCMODE) == O_RDONLY) {
         if (offset < 0)
             return -EINVAL;
@@ -1231,7 +1252,15 @@ static int adb_read(const char *path, char *buf, size_t size, off_t offset,
 }
 
 static int adb_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
-    if (fi->fh == FAKE_FH) return (int)size;
+    if (fi->fh == FAKE_FH) {
+        META_LOCK;
+        auto it = appledoubleFakes.find(path);
+        if (it != appledoubleFakes.end() && offset >= 0 && (size_t)offset + size <= FAKE_MAX) {
+            if (it->second.size() < (size_t)offset + size) it->second.resize(offset + size);
+            it->second.replace(offset, size, buf, size);
+        }
+        return (int)size;
+    }
     //string path_string;
     //string local_path_string;
     //path_string.assign(path);
@@ -1444,7 +1473,14 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
 }
 
 static int adb_truncate(const char *path, off_t size) {
-    SWALLOW(path, 0);
+    {
+        META_LOCK;
+        auto it = appledoubleFakes.find(path);
+        if (it != appledoubleFakes.end()) {
+            if (size >= 0 && (size_t)size <= FAKE_MAX) it->second.resize(size);
+            return 0;
+        }
+    }
     string path_string;
     string local_path_string;
     path_string.assign(path);
@@ -1564,8 +1600,9 @@ static int adb_rename(const char *from, const char *to) {
     META_LOCK;
     if (is_swallowed(from)) {
         // Fake sidecar: nothing on the phone to move; the fake follows the rename.
+        string bytes = appledoubleFakes[from];
         appledoubleFakes.erase(from);
-        if (is_appledouble(to)) appledoubleFakes.insert(to);
+        if (is_appledouble(to)) appledoubleFakes[to] = bytes;
         return 0;
     }
     // A real file now takes this name on the phone.

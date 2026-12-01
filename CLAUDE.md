@@ -79,7 +79,7 @@ B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp
 Upstream pin: commit `277c088`. FUSE op registration is in `main()`.
 
 Finder compatibility no-ops: `._*` AppleDouble sidecars created through the mount are
-swallowed (kept only in an in-memory set as fake 0-byte files; unlink/rename of those is a
+swallowed (kept only in memory, never on the phone; their bytes are kept because macOS stores xattrs in them; unlink/rename of those is a
 no-op); real `._*` files already on the phone behave normally. chmod/chown/chflags/set*time
 and setxattr/removexattr succeed as no-ops (Android has no owners/modes/xattrs).
 

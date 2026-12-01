@@ -100,7 +100,7 @@ No unit tests yet — everything is verified against a running emulator/device w
 as ground truth. When changing the daemon, always: mount → create/modify/rename/delete a
 file through the mount → confirm each with `adb shell ls`/`cat` → check `df -h <mount>`
 shows real `/sdcard` space → unmount cleanly (`mount | grep DroidMount` empty). A
-`tests/smoke.sh` that scripts this would be a good addition.
+`ANDROID_SERIAL=emulator-<n> tests/smoke.sh` runs these steps on an emulator and cleans up after itself (not in `tool/ci.sh`; it needs a running emulator).
 
 ## Known limits / future work
 

@@ -9,6 +9,8 @@
 - New: DMG release, optional signing and notarization, bundled adb fallback (Apache 2.0 NOTICE included).
 - Fix: a file can be read back right after it was written.
 - Fix: copying with Finder or `cp` no longer fails with "could not copy extended attributes".
+- Fix: a cancelled or failed copy never deletes a file that was already at the destination.
+- Known limit: if you copy over a file with the same name and cancel, the old file may be partly replaced or removed by adb. Copy to a new name if the old file matters.
 - Docs: end-user README, troubleshooting guide, developer notes in docs/DEVELOPING.md.
 
 ## 1.1.1

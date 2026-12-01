@@ -83,6 +83,13 @@ if args.count == 2 && args[1] == "--selftest" {
     check(SetupCheck.resolveAdb(system: ["/x/adb"], bundled: "/app/Resources/adb", isExecutable: ex) == "/app/Resources/adb", "bundled adb fallback")
     check(SetupCheck.resolveAdb(system: ["/x/adb"], bundled: "/y/adb", isExecutable: ex) == nil, "none found")
     check(SetupCheck.resolveAdb(system: [], bundled: nil, isExecutable: ex) == nil, "no bundled")
+    check(UpdateChecker.isNewer("v1.2.0", than: "1.1.1") && UpdateChecker.isNewer("1.10.0", than: "1.9.9"), "newer detected")
+    check(!UpdateChecker.isNewer("1.1.1", than: "1.1.1") && !UpdateChecker.isNewer("v1.1", than: "1.1.1") && !UpdateChecker.isNewer("1.0.9", than: "1.1.1"), "same or older is not newer")
+    check(UpdateChecker.isNewer("2", than: "1.9.9") && !UpdateChecker.isNewer("junk", than: "1.0.0") && !UpdateChecker.isNewer("1.0.0", than: "junk"), "short and bad versions")
+    check(UpdateChecker.parse("v1.2.3-beta") == [1, 2, 3], "suffix ignored")
+    check(UpdateChecker.evaluate(json: Data("{\"tag_name\":\"v9.0.0\",\"html_url\":\"https://x.test/r\"}".utf8), current: "1.1.1") == .newer(version: "9.0.0", page: URL(string: "https://x.test/r")!), "release json newer")
+    check(UpdateChecker.evaluate(json: Data("{\"tag_name\":\"v1.1.1\"}".utf8), current: "1.1.1") == .upToDate, "release json same")
+    check(UpdateChecker.evaluate(json: Data("{}".utf8), current: "1.1.1") == .failed && UpdateChecker.evaluate(json: Data("x".utf8), current: "1.1.1") == .failed, "release json bad")
     print(bad == 0 ? "selftest OK" : "selftest FAILED")
     exit(bad == 0 ? 0 : 1)
 }

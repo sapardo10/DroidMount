@@ -17,6 +17,15 @@ permissions:
 jobs:
   build-and-release:
     runs-on: macos-latest
+    env:
+      # Secrets are exposed here so steps can test `env.X != ''` (the secrets
+      # context is not usable in step `if:`). All six present = sign + notarize.
+      MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+      NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,24 +39,131 @@ jobs:
           brew install pkg-config
           brew install --cask macos-fuse-t/homebrew-cask/fuse-t
 
-      - name: Build adbfs daemon
-        run: ./build.sh
-
-      - name: Build DroidMount.app
-        run: ./app/build_app.sh
-
-      - name: Zip app bundle
+      - name: Install build dependencies
         run: |
-          cd build
-          ditto -c -k --sequesterRsrc --keepParent DroidMount.app \
-            "../DroidMount-v${{ steps.version.outputs.version }}.zip"
+          brew install pkg-config
+          brew install --cask macos-fuse-t/homebrew-cask/fuse-t
+
+      # Runs ./build.sh, ./app/build_app.sh (ad-hoc signed app in build/) and
+      # compiles the test harness. Gate: nothing is published if this fails.
+      - name: Local CI (tool/ci.sh)
+        run: tool/ci.sh
+
+      # PLACEHOLDER (DM-11): download Google platform-tools (adb) from the
+      # official URL at a pinned version, verify its SHA-256, and copy adb into
+      # DroidMount.app/Contents/Resources BEFORE the signing step below, so it
+      # is signed and notarized with the app. Not implemented yet.
+
+      - name: Signing enabled?
+        id: signing
+        run: |
+          if [ -n "$MACOS_CERT_P12_BASE64" ] && [ -n "$MACOS_CERT_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ] \
+             && [ -n "$NOTARY_KEY_P8_BASE64" ] && [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER_ID" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets missing: keeping the ad-hoc signed build."
+          fi
+
+      - name: Import Developer ID certificate
+        if: env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_CERT_PASSWORD != '' && env.APPLE_TEAM_ID != '' && env.NOTARY_KEY_P8_BASE64 != '' && env.NOTARY_KEY_ID != '' && env.NOTARY_ISSUER_ID != ''
+        run: |
+          KC="$RUNNER_TEMP/droidmount.keychain-db"
+          KCPASS="$(uuidgen)"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPASS" "$KC" >/dev/null
+          EXISTING="$(security list-keychains -d user | tr -d '"')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KC" $EXISTING
+          rm -f "$RUNNER_TEMP/cert.p12"
+          echo "KEYCHAIN=$KC" >> "$GITHUB_ENV"
+
+      - name: Sign app (Developer ID, hardened runtime)
+        if: env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_CERT_PASSWORD != '' && env.APPLE_TEAM_ID != '' && env.NOTARY_KEY_P8_BASE64 != '' && env.NOTARY_KEY_ID != '' && env.NOTARY_ISSUER_ID != ''
+        run: |
+          APP=build/DroidMount.app
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+          [ -n "$IDENTITY" ] || { echo "No Developer ID Application identity in the certificate"; exit 1; }
+          ENT=tool/DroidMount.entitlements
+          # Inside-out: the daemon first, then the bundle. Both carry the entitlement
+          # (adbfs loads the FUSE-T dylib, signed by another team).
+          codesign --force --timestamp --options runtime --entitlements "$ENT" \
+            --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP/Contents/Resources/adbfs"
+          codesign --force --timestamp --options runtime --entitlements "$ENT" \
+            --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Notarize and staple app
+        if: env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_CERT_PASSWORD != '' && env.APPLE_TEAM_ID != '' && env.NOTARY_KEY_P8_BASE64 != '' && env.NOTARY_KEY_ID != '' && env.NOTARY_ISSUER_ID != ''
+        run: |
+          echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          ditto -c -k --keepParent build/DroidMount.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+          xcrun stapler staple build/DroidMount.app
+          xcrun stapler validate build/DroidMount.app
+
+      - name: Build DMG and zip
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          tool/make_dmg.sh build/DroidMount.app "DroidMount-v$V.dmg"
+          ditto -c -k --sequesterRsrc --keepParent build/DroidMount.app "DroidMount-v$V.zip"
+
+      - name: Notarize and staple DMG
+        if: env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_CERT_PASSWORD != '' && env.APPLE_TEAM_ID != '' && env.NOTARY_KEY_P8_BASE64 != '' && env.NOTARY_KEY_ID != '' && env.NOTARY_ISSUER_ID != ''
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          xcrun notarytool submit "DroidMount-v$V.dmg" \
+            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+          xcrun stapler staple "DroidMount-v$V.dmg"
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
+          [ -z "${KEYCHAIN:-}" ] || security delete-keychain "$KEYCHAIN" || true
+
+      - name: Write release notes
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          {
+            echo "## Install"
+            echo
+            echo "1. Install FUSE-T (the drive component), once: \`brew install --cask macos-fuse-t/homebrew-cask/fuse-t\` or download it from https://www.fuse-t.org (needs your Mac password)."
+            echo "2. Open the DMG and drag **DroidMount** onto **Applications**."
+            echo "3. On the phone: turn on USB debugging, plug in the cable, tap **Allow** on the phone."
+            echo "4. Open DroidMount from Applications. It appears in the menu bar."
+            echo
+            if [ "$SIGNED" = "true" ]; then
+              echo "## First launch"
+              echo
+              echo "This build is signed with a Developer ID and notarized by Apple. Open it normally."
+              echo "DroidMount may ask to control Finder the first time you send files: click OK."
+            else
+              echo "## First launch (unsigned build)"
+              echo
+              echo "This build is not signed by an Apple-registered developer, so macOS blocks it the first time:"
+              echo
+              echo "1. Open DroidMount from Applications. macOS says it cannot be opened. Click **Done**."
+              echo "2. Open **System Settings → Privacy & Security**, scroll to **Security**."
+              echo "3. Click **Open Anyway** next to DroidMount, then enter your password."
+              echo "4. Click **Open** in the next prompt. You do this only once."
+              echo
+              echo "DroidMount may ask to control Finder the first time you send files: click OK."
+            fi
+          } > release-notes.md
 
       - name: Create/update GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: DroidMount v${{ steps.version.outputs.version }}
-          body: |
-            Unsigned build — first launch requires right-click → Open (Gatekeeper).
-            See the README for one-time setup (FUSE-T + USB debugging).
-          files: DroidMount-v${{ steps.version.outputs.version }}.zip
+          body_path: release-notes.md
+          files: |
+            DroidMount-v${{ steps.version.outputs.version }}.dmg
+            DroidMount-v${{ steps.version.outputs.version }}.zip

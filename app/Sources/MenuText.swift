@@ -29,7 +29,6 @@ enum IconState: Equatable {
 /// Plain-language text for the menu and notifications. No serials, no raw errors.
 enum MenuText {
     static let fallbackModel = "Android phone"
-    static let genericMountProblem = "DroidMount couldn't show your phone in Finder. Unplug the cable, plug it in again, then choose Show in Finder."
 
     /// Model name for display: trimmed, "Android phone" when unknown.
     static func cleanModel(_ raw: String?) -> String {
@@ -55,7 +54,7 @@ enum MenuText {
                           devices: [Device], pending: [PendingDevice], copying: Bool) -> IconState {
         if copying { return .busy }
         switch mount {
-        case .mounting: return .busy
+        case .mounting, .recovering: return .busy
         case .mounted: return .mounted
         case .error: return .problem
         case .unmounted: break
@@ -65,12 +64,6 @@ enum MenuText {
         return .ready
     }
 
-    /// Turn a raw mount error into a sentence that names the next action.
-    /// Tool problems (FUSE-T, adb) are already plain sentences and pass through.
-    static func plainMountError(_ raw: String) -> String {
-        SetupCheck.isToolProblem(raw) ? raw : genericMountProblem
-    }
-
     static func header(toolProblem: String?, mount: MountController.State,
                        devices: [Device], pending: [PendingDevice], copying: Bool) -> String {
         let names = MenuText.names(devices)
@@ -78,7 +71,8 @@ enum MenuText {
         switch mount {
         case .mounting(let s): return "Connecting \(name(s))…"
         case .mounted(let s): return copying ? "Copying files…" : "\(name(s)) is ready in Finder"
-        case .error(let m): return "⚠ " + plainMountError(m)
+        case .recovering(let s): return "Reconnecting \(name(s))…"
+        case .error(let e): return "⚠ " + e.sentence
         case .unmounted: break
         }
         if copying { return "Copying files…" }
@@ -95,8 +89,9 @@ enum MenuText {
     static func readyInFinder(_ name: String) -> String { "\(name) is ready in Finder." }
     static func ejected(_ name: String) -> String { "\(name) was removed from Finder." }
     static func unplugged(_ name: String) -> String { "\(name) was unplugged. Plug it back in to use it again." }
-    static func mountFailed(_ name: String) -> String {
-        "DroidMount couldn't show \(name) in Finder. Unplug the cable, plug it in again, then choose Show in Finder."
+    static func mountFailed(_ name: String, _ error: MountError) -> String {
+        error.isToolProblem ? error.sentence
+            : "DroidMount couldn't show \(name) in Finder. \(error.cause) Unplug the cable, plug it in again, then choose Show in Finder."
     }
     static let transferFailed = "The copy didn't finish. Make sure the phone is unlocked and has free space, then try again."
     static let copyExplanation = "Copy files between your Mac and the phone, much faster than dragging in Finder."

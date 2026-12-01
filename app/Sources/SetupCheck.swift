@@ -60,10 +60,6 @@ enum SetupCheck {
         return nil
     }
 
-    static func isToolProblem(_ message: String) -> Bool {
-        message == fuseSentence || message == adbSentence
-    }
-
     /// Plain sentence for a phone that is attached but not usable.
     static func phoneProblem(_ state: PhoneState) -> String? {
         switch state {

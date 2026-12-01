@@ -46,8 +46,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Notifier.shared.requestAuthorization()
         monitor.onChange = { [weak self] new in self?.handleDeviceChange(new) }
         mounter.onStateChange = { [weak self] s in self?.handleMountStateChange(s) }
+        monitor.onPendingChange = { [weak self] in self?.rebuildMenu() }
+        SetupWindowController.shared.onRefresh = { [weak self] in self?.rebuildMenu() }
         monitor.start()
         rebuildMenu()
+        if !SetupWindowController.isCompleted { showSetupGuide() }
 
         // Re-adopt a mount that was already active (app relaunched with the drive up).
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
@@ -124,6 +127,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let name = monitor.devices.first { $0.serial == serial }?.model ?? serial
                 Notifier.shared.post("disconnected", title: "DroidMount",
                                      message: "“\(name)” disconnected — drive unmounted.")
+            } else if SetupCheck.isToolProblem(msg) {
+                // Missing FUSE-T / adb: no retry; the menu header and Setup Guide explain it.
+                mountFailures.removeAll()
             } else if let serial = lastSerialOfAttempt {
                 // A mount attempt failed. Retry silently while the device is
                 // connected (boot race: adb reports the device before /sdcard is
@@ -168,6 +174,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(statusHeader())
         menu.addItem(.separator())
+        // Missing FUSE-T / adb: the setup guide is the next action.
+        let setupFirst = SetupCheck.toolProblem() != nil
+        if setupFirst {
+            menu.addItem(actionItem("Setup Guide…", #selector(openSetupGuide)))
+            menu.addItem(.separator())
+        }
 
         switch mounter.state {
         case .mounted(let serial):
@@ -218,6 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
+        if !setupFirst { menu.addItem(actionItem("Setup Guide…", #selector(openSetupGuide))) }
         let quit = actionItem("Quit DroidMount", #selector(quit))
         quit.keyEquivalent = "q"
         quit.keyEquivalentModifierMask = .command
@@ -227,6 +240,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func statusHeader() -> NSMenuItem {
         let title: String
+        var busy = false
+        switch mounter.state {
+        case .mounted, .mounting: busy = true
+        default: break
+        }
+        if !busy, let problem = SetupCheck.toolProblem() {
+            let item = NSMenuItem(title: "⚠ \(problem)", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            return item
+        }
+        if !busy, monitor.devices.isEmpty, let p = monitor.pending.first,
+           let sentence = SetupCheck.phoneProblem(p.state) {
+            let item = NSMenuItem(title: "⚠ \(sentence)", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            return item
+        }
         switch mounter.state {
         case .mounted(let serial):
             let name = monitor.devices.first { $0.serial == serial }?.model ?? serial
@@ -272,6 +301,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openFinder() { mounter.revealInFinder() }
 
+    @objc private func openSetupGuide() { showSetupGuide() }
+
+    private func showSetupGuide() {
+        SetupWindowController.shared.show(monitor: monitor)
+    }
+
     @objc private func toggleAutoMount() {
         autoMountEnabled = !autoMountEnabled
         rebuildMenu()
@@ -315,7 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func sendFinderSelection() {
         guard let serial = activeSerial() else { alert("Connect a device first."); return }
-        guard let bt = BulkTransfer(serial: serial) else { alert("adb not found."); return }
+        guard let bt = BulkTransfer(serial: serial) else { alert(SetupCheck.adbSentence); return }
 
         switch bt.classify(BulkTransfer.finderSelection()) {
         case .empty:

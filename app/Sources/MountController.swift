@@ -22,14 +22,7 @@ final class MountController {
 
     /// Resolve the adb binary path, preferring the Android SDK location.
     static func adbPath() -> String? {
-        let home = NSHomeDirectory()
-        let candidates = [
-            "\(home)/Library/Android/sdk/platform-tools/adb",
-            "/opt/homebrew/bin/adb",
-            "/usr/local/bin/adb",
-            "/usr/bin/adb",
-        ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        SetupCheck.findAdb()
     }
 
     /// Resolve the adbfs daemon: bundled in Resources, or the dev build under bin/.
@@ -57,8 +50,12 @@ final class MountController {
 
     func mount(serial: String) {
         guard daemon == nil else { return }
+        // Missing tools fail at once with a plain sentence (no daemon launch, no retry).
+        if let problem = SetupCheck.toolProblem() {
+            setState(.error(problem)); return
+        }
         guard let adb = MountController.adbPath() else {
-            setState(.error("adb not found")); return
+            setState(.error(SetupCheck.adbSentence)); return
         }
         guard let adbfs = MountController.adbfsPath() else {
             setState(.error("adbfs daemon not found")); return

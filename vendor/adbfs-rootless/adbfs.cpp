@@ -1008,6 +1008,10 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
         META_LOCK;
         truncated = fileTruncated[path_string];
         if (truncated) fileTruncated[path_string] = false;
+        // DroidMount: the flag means "the local copy is already truncated, use it".
+        // If that copy is gone (released), take the normal device path instead.
+        struct stat lst;
+        if (truncated && stat(filehandle_path.c_str(), &lst) != 0) truncated = false;
     }
     if (!truncated){
         queue<string> output;
@@ -1333,7 +1337,13 @@ static int adb_release(const char *path, struct fuse_file_info *fi) {
             return -errno;
     }
 
-    // remove local copy
+    // remove local copy, and with it any "use the truncated local copy" flag
+    // (a truncate during a write would otherwise make the next open use the
+    // deleted copy: ENOENT on read-after-write).
+    {
+        META_LOCK;
+        fileTruncated.erase(cacheKey(path));
+    }
     unlink(local_path_string.c_str());
     return 0;
 }

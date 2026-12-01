@@ -105,10 +105,12 @@
  /**
     Return the result of executing the given command string, using
     exec_command, on the local host.
-@@ -237,6 +301,58 @@
+@@ -235,6 +299,58 @@
+ {
+   string_replacer(path, "'", "'\\''");
    string_replacer(path, "\"", "\\\"");
- }
- 
++}
++
 +// DroidMount (fast browsing): short-TTL cache of `ls -la` directory listings,
 +// keyed like fileData (escaped FUSE path). Finder re-lists a directory on
 +// focus changes, refreshes and back-navigation; serving those from a 2 s
@@ -159,11 +161,9 @@
 +    shell_escape_path(key);
 +    lock_guard<mutex> g(dirListingsLock);
 +    dirListings.erase(key);
-+}
-+
+ }
+ 
  /**
-    Make a secure temporary directory for each mounted filesystem. Use with
-    ANDROID_SERIAL environment variable to mount multiple phones at once.
 @@ -310,9 +426,10 @@
  {
      string cmd;
@@ -480,14 +480,15 @@
      string path_string;
      string local_path_string;
      path_string.assign(path);
-@@ -759,31 +998,80 @@
+@@ -758,32 +997,85 @@
+     path_string.assign(path);
      shell_escape_path(path_string);
      shell_escape_path(local_path_string);
- 
++
 +    string dev = devPath(path);
 +    string dev_escaped = dev;
 +    shell_escape_path(dev_escaped);
-+
+ 
      cout << "-- adb_open --" << path_string << " " << local_path_string << "\n";
 -    if (!fileTruncated[path_string]){
 +    bool truncated;
@@ -495,6 +496,10 @@
 +        META_LOCK;
 +        truncated = fileTruncated[path_string];
 +        if (truncated) fileTruncated[path_string] = false;
++        // DroidMount: the flag means "the local copy is already truncated, use it".
++        // If that copy is gone (released), take the normal device path instead.
++        struct stat lst;
++        if (truncated && stat(filehandle_path.c_str(), &lst) != 0) truncated = false;
 +    }
 +    if (!truncated){
          queue<string> output;
@@ -575,7 +580,7 @@
  
      return 0;
  }
-@@ -791,6 +1079,140 @@
+@@ -791,6 +1083,140 @@
  static int adb_read(const char *path, char *buf, size_t size, off_t offset,
      struct fuse_file_info *fi)
  {
@@ -716,7 +721,7 @@
      int fd;
      int res;
      fd = fi->fh; //open(local_path_string.c_str(), O_RDWR);
-@@ -805,6 +1227,7 @@
+@@ -805,6 +1231,7 @@
  }
  
  static int adb_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
@@ -724,7 +729,7 @@
      //string path_string;
      //string local_path_string;
      //path_string.assign(path);
-@@ -812,7 +1235,10 @@
+@@ -812,7 +1239,10 @@
  
      int fd = fi->fh; //open(local_path_string.c_str(), O_CREAT|O_RDWR|O_TRUNC);
  
@@ -736,7 +741,7 @@
  
      int res = pwrite(fd, buf, size, offset);
      //close(fd);
-@@ -825,6 +1251,7 @@
+@@ -825,6 +1255,7 @@
  
  
  static int adb_flush(const char *path, struct fuse_file_info *fi) {
@@ -744,7 +749,7 @@
      string path_string;
      string local_path_string;
      path_string.assign(path);
-@@ -835,21 +1262,47 @@
+@@ -835,21 +1266,47 @@
  
      shell_escape_path(path_string);
      shell_escape_path(local_path_string);
@@ -798,13 +803,15 @@
      // just like in the other functions
      string path_string;
      string local_path_string;
-@@ -861,11 +1314,27 @@
+@@ -861,11 +1318,33 @@
  
      // untouched
      int fd = fi->fh;
 -    filePendingWrite.erase(filePendingWrite.find(fd));
 -    close(fd);
 -    
+-    // remove local copy
+-    unlink(local_path_string.c_str());    
 +    {
 +        lock_guard<mutex> g(pendingLock);
 +        map<int, bool>::iterator pending = filePendingWrite.find(fd);
@@ -824,13 +831,18 @@
 +            return -errno;
 +    }
 +
-     // remove local copy
--    unlink(local_path_string.c_str());    
++    // remove local copy, and with it any "use the truncated local copy" flag
++    // (a truncate during a write would otherwise make the next open use the
++    // deleted copy: ENOENT on read-after-write).
++    {
++        META_LOCK;
++        fileTruncated.erase(cacheKey(path));
++    }
 +    unlink(local_path_string.c_str());
      return 0;
  }
  
-@@ -875,12 +1344,23 @@
+@@ -875,12 +1354,23 @@
  }
  
  static int adb_utimens(const char *path, const struct timespec ts[2]) {
@@ -855,7 +867,7 @@
      bool set_atime = true;
      bool set_mtime = true;
      struct timespec atime = ts[0];
-@@ -907,7 +1387,7 @@
+@@ -907,7 +1397,7 @@
          command.append("touch -a -d ");
          command.append(format_touch_time(atime, touch_gnu_mode));
          command.append(" '");
@@ -864,7 +876,7 @@
          command.append("'");
          if (set_mtime)
              command.append(" && ");
-@@ -916,7 +1396,7 @@
+@@ -916,7 +1406,7 @@
          command.append("touch -m -d ");
          command.append(format_touch_time(mtime, touch_gnu_mode));
          command.append(" '");
@@ -873,7 +885,7 @@
          command.append("'");
      }
      cout << command<<"\n";
-@@ -944,16 +1424,20 @@
+@@ -944,16 +1434,20 @@
      }
  
      // If we forgot to mount -o rescan then we can remount and touch to trigger the scan.
@@ -896,7 +908,7 @@
      local_path_string = tempDirPath;
      string_replacer(path_string,"/","-");
      local_path_string.append(path_string);
-@@ -961,30 +1445,60 @@
+@@ -961,30 +1455,60 @@
      string local_path_string_escaped = local_path_string;
      shell_escape_path(path_string);
      shell_escape_path(local_path_string_escaped);
@@ -967,7 +979,7 @@
      string path_string;
      string local_path_string;
      path_string.assign(path);
-@@ -998,37 +1512,54 @@
+@@ -998,37 +1522,54 @@
  
      shell_escape_path(path_string);
      shell_escape_path(local_path_string);
@@ -1027,7 +1039,7 @@
      string local_from_string,local_to_string = tempDirPath;
  
      string from_string = string(from), to_string = string(to);
-@@ -1044,27 +1575,36 @@
+@@ -1044,27 +1585,36 @@
      shell_escape_path(to_string);
  
  
@@ -1069,7 +1081,7 @@
      local_path_string = tempDirPath;
      string_replacer(path_string,"/","-");
      local_path_string.append(path_string);
-@@ -1072,24 +1612,31 @@
+@@ -1072,24 +1622,31 @@
  
      shell_escape_path(path_string);
      shell_escape_path(local_path_string);
@@ -1106,7 +1118,7 @@
      local_path_string = tempDirPath;
      string_replacer(path_string,"/","-");
      local_path_string.append(path_string);
-@@ -1097,13 +1644,17 @@
+@@ -1097,13 +1654,17 @@
  
      shell_escape_path(path_string);
      shell_escape_path(local_path_string);
@@ -1127,7 +1139,7 @@
      unlink(local_path_string.c_str());
      return 0;
  }
-@@ -1111,8 +1662,10 @@
+@@ -1111,8 +1672,10 @@
  static int adb_readlink(const char *path, char *buf, size_t size)
  {
      cout << "adb_readlink" << endl;
@@ -1140,7 +1152,7 @@
  
      queue<string> output;
  
-@@ -1123,10 +1676,18 @@
+@@ -1123,10 +1686,18 @@
              num_slashes++;
      if (num_slashes >= 1) num_slashes--;
  
@@ -1162,7 +1174,7 @@
          command.append("'");
          output = adb_shell(command);
          if (output.empty())
-@@ -1137,15 +1698,16 @@
+@@ -1137,15 +1708,16 @@
             (!output.front().compare(output.front().length() - sizeof(PERMISSION_ERR_MSG) + 1,
                                      sizeof(PERMISSION_ERR_MSG) - 1, PERMISSION_ERR_MSG)))
          {
@@ -1182,7 +1194,7 @@
      if (res.empty()) {
          // file exists, but no info available
          return -EINVAL;
-@@ -1205,6 +1767,16 @@
+@@ -1205,6 +1777,16 @@
      adbfs_oper.utimens = adb_utimens;
      adbfs_oper.truncate = adb_truncate;
      adbfs_oper.mknod = adb_mknod;
@@ -1199,7 +1211,7 @@
      adbfs_oper.mkdir = adb_mkdir;
      adbfs_oper.rename = adb_rename;
      adbfs_oper.rmdir = adb_rmdir;
-@@ -1216,5 +1788,25 @@
+@@ -1216,5 +1798,25 @@
      memset(&adbfs_conf, 0, sizeof(adbfs_conf));
      fuse_opt_parse(&args, &adbfs_conf, adb_opts, NULL);
  

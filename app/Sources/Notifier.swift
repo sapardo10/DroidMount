@@ -7,6 +7,10 @@ final class Notifier {
     static let shared = Notifier()
     private init() {}
 
+    /// Called on the main queue with the message text when notifications are
+    /// denied, so the app can show the same text in the menu.
+    var onSuppressed: ((String) -> Void)?
+
     func requestAuthorization() {
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
@@ -16,10 +20,16 @@ final class Notifier {
     }
 
     func post(_ id: String, title: String, message: String) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = message
-        let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            if settings.authorizationStatus == .denied {
+                DispatchQueue.main.async { self?.onSuppressed?(message) }
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = message
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        }
     }
 }

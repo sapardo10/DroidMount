@@ -21,6 +21,41 @@ if args.count == 2 && args[1] == "--selftest" {
     check(!BulkTransfer.isDisconnectError("adb: error: remote secure_mkdirs failed: Permission denied"), "permission is not disconnect")
     check(BulkTransfer.isAutomationDenied("execution error: Not authorized to send Apple events to Finder. (-1743)"), "automation denied")
     check(!BulkTransfer.isAutomationDenied("syntax error"), "other osascript error")
+    // DM-4: icon states and plain wording.
+    let a = Device(serial: "SER111", model: "Galaxy S25")
+    let b = Device(serial: "SER222", model: "Galaxy S25")
+    let c = Device(serial: "SER333", model: "Pixel 8")
+    let pend = [PendingDevice(serial: "SER444", state: .unauthorized)]
+    func icon(_ tp: String? = nil, m: MountController.State = .unmounted, d: [Device] = [],
+              p: [PendingDevice] = [], copying: Bool = false) -> IconState {
+        MenuText.iconState(toolProblem: tp, mount: m, devices: d, pending: p, copying: copying)
+    }
+    func head(_ tp: String? = nil, m: MountController.State = .unmounted, d: [Device] = [],
+              p: [PendingDevice] = [], copying: Bool = false) -> String {
+        MenuText.header(toolProblem: tp, mount: m, devices: d, pending: p, copying: copying)
+    }
+    check(icon() == .noPhone, "icon no phone")
+    check(icon(d: [a]) == .ready, "icon ready")
+    check(icon(m: .mounted(serial: "SER111"), d: [a]) == .mounted, "icon mounted")
+    check(icon(m: .mounting(serial: "SER111"), d: [a]) == .busy, "icon mounting is busy")
+    check(icon(d: [a], copying: true) == .busy, "icon copying is busy")
+    check(icon(m: .error("daemon exited"), d: [a]) == .problem, "icon error")
+    check(icon(SetupCheck.fuseSentence) == .problem, "icon tool problem")
+    check(icon(p: pend) == .problem, "icon unauthorized phone")
+    check(Set([IconState.noPhone, .ready, .mounted, .busy, .problem].map(\.symbol)).count == 5, "five distinct symbols")
+    check(head(m: .mounted(serial: "SER111"), d: [a]) == "Galaxy S25 is ready in Finder", "mounted header")
+    check(head(d: [a, c]) == "2 phones connected", "several header")
+    check(head(m: .error("daemon exited"), d: [a]) == "\u{26A0} " + MenuText.genericMountProblem, "error is plain")
+    check(MenuText.plainMountError("mount timed out") == MenuText.genericMountProblem, "raw error hidden")
+    check(MenuText.plainMountError(SetupCheck.fuseSentence) == SetupCheck.fuseSentence, "tool sentence kept")
+    let texts = [head(m: .mounted(serial: "SER111"), d: [a]), head(d: [a, c]), head(p: pend), head(m: .error("launch failed: x"), d: [a]),
+                 MenuText.readyInFinder("Galaxy S25"), MenuText.unplugged("Galaxy S25"), MenuText.mountFailed("Galaxy S25"), MenuText.transferFailed]
+    check(texts.allSatisfy { !$0.contains("SER") && !$0.contains("emulator-") && !$0.contains("~/DroidMount") && !$0.contains("read/write") }, "no serials or jargon")
+    check(MenuText.names([a, b, c])["SER111"] == "Galaxy S25" && MenuText.names([a, b, c])["SER222"] == "Galaxy S25 (2)", "duplicate models told apart")
+    check(MenuText.cleanModel("  \n") == "Android phone" && MenuText.cleanModel(nil) == "Android phone", "model fallback")
+    check(MenuText.cleanModel("Galaxy S25\n") == "Galaxy S25", "model trimmed")
+    check(DeviceMonitor.parse("List of devices attached\nSER111 device usb:1 model:SM_S931B\n").first?.serial == "SER111", "parse serial")
+    check(DeviceMonitor.parse("SER111 device usb:1\n").first?.model == "Android phone", "parse fallback")
     print(bad == 0 ? "selftest OK" : "selftest FAILED")
     exit(bad == 0 ? 0 : 1)
 }

@@ -2,7 +2,7 @@ import Foundation
 
 struct Device: Equatable {
     let serial: String
-    let model: String       // human-friendly, e.g. "Pixel 7" or "emulator-5554"
+    let model: String       // phone model name, e.g. "Pixel 7"; "Android phone" when unknown
     var isEmulator: Bool { serial.hasPrefix("emulator-") }
 }
 
@@ -72,10 +72,47 @@ final class DeviceMonitor {
             }
             // Ignore results from superseded polls (slow adb, next tick already ran).
             guard let self, self.isCurrent(gen) else { return }
-            let parsed = DeviceMonitor.parse(out)
+            let parsed = DeviceMonitor.parse(out).map {
+                Device(serial: $0.serial, model: self.modelName(adb: adb, serial: $0.serial))
+            }
             let pend = DeviceMonitor.parsePending(out)
             DispatchQueue.main.async { self.update(parsed); self.updatePending(pend) }
         }
+    }
+
+    private var modelCache: [String: String] = [:]
+    private var modelFailedAt: [String: Date] = [:]
+
+    /// Model name from `getprop ro.product.model`, cached per serial. A failed
+    /// lookup is retried after 20 s; until then the phone shows as "Android phone".
+    private func modelName(adb: String, serial: String) -> String {
+        lock.lock()
+        if let m = modelCache[serial] { lock.unlock(); return m }
+        if let t = modelFailedAt[serial], Date().timeIntervalSince(t) < 20 {
+            lock.unlock(); return MenuText.fallbackModel
+        }
+        lock.unlock()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: adb)
+        p.arguments = ["-s", serial, "shell", "getprop", "ro.product.model"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        var raw = ""
+        do {
+            try p.run()
+            let watchdog = DispatchWorkItem { if p.isRunning { p.terminate() } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: watchdog)
+            p.waitUntilExit()
+            watchdog.cancel()
+            raw = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        } catch {}
+        let name = MenuText.cleanModel(raw)
+        lock.lock()
+        if name == MenuText.fallbackModel { modelFailedAt[serial] = Date() }
+        else { modelCache[serial] = name; modelFailedAt[serial] = nil }
+        lock.unlock()
+        return name
     }
 
     private func isCurrent(_ gen: Int) -> Bool {
@@ -117,10 +154,10 @@ final class DeviceMonitor {
             let cols = line.split(separator: " ", omittingEmptySubsequences: true)
             guard cols.count >= 2, cols[1] == "device" else { continue }
             let serial = String(cols[0])
-            // Prefer the `model:` field for a friendly name.
-            var model = serial
+            // Placeholder name; the monitor replaces it with getprop ro.product.model.
+            var model = MenuText.fallbackModel
             for col in cols where col.hasPrefix("model:") {
-                model = String(col.dropFirst("model:".count)).replacingOccurrences(of: "_", with: " ")
+                model = MenuText.cleanModel(String(col.dropFirst("model:".count)).replacingOccurrences(of: "_", with: " "))
             }
             result.append(Device(serial: serial, model: model))
         }

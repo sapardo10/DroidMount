@@ -19,6 +19,7 @@ VERSION="$(cat "$ROOT/VERSION")"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 cp "$DAEMON" "$APP/Contents/Resources/adbfs"
+cp "$APPDIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 echo "Compiling Swift sources…"
 swiftc -O \
@@ -27,7 +28,12 @@ swiftc -O \
   "$APPDIR/Sources/"*.swift
 
 # Ad-hoc sign so the bundle launches without "damaged" warnings on first run.
-codesign --force --deep --sign - "$APP" 2>/dev/null || true
+# A failed signature stops the build: an unsigned bundle is not a valid deliverable.
+if ! codesign --force --deep --sign - "$APP"; then
+  echo "ERROR: ad-hoc code signing failed for $APP (see codesign output above)." >&2
+  echo "       Fix the signing problem and rerun app/build_app.sh." >&2
+  exit 1
+fi
 
 echo "Built: $APP"
 echo "Run with:  open \"$APP\"   (or for logs:  \"$APP/Contents/MacOS/DroidMount\")"

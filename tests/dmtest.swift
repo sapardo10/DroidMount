@@ -76,6 +76,13 @@ if args.count == 2 && args[1] == "--selftest" {
     check(MenuText.cleanModel("Galaxy S25\n") == "Galaxy S25", "model trimmed")
     check(DeviceMonitor.parse("List of devices attached\nSER111 device usb:1 model:SM_S931B\n").first?.serial == "SER111", "parse serial")
     check(DeviceMonitor.parse("SER111 device usb:1\n").first?.model == "Android phone", "parse fallback")
+    check(UpdateChecker.isNewer("v1.2.0", than: "1.1.1") && UpdateChecker.isNewer("1.10.0", than: "1.9.9"), "newer detected")
+    check(!UpdateChecker.isNewer("1.1.1", than: "1.1.1") && !UpdateChecker.isNewer("v1.1", than: "1.1.1") && !UpdateChecker.isNewer("1.0.9", than: "1.1.1"), "same or older is not newer")
+    check(UpdateChecker.isNewer("2", than: "1.9.9") && !UpdateChecker.isNewer("junk", than: "1.0.0") && !UpdateChecker.isNewer("1.0.0", than: "junk"), "short and bad versions")
+    check(UpdateChecker.parse("v1.2.3-beta") == [1, 2, 3], "suffix ignored")
+    check(UpdateChecker.evaluate(json: Data("{\"tag_name\":\"v9.0.0\",\"html_url\":\"https://x.test/r\"}".utf8), current: "1.1.1") == .newer(version: "9.0.0", page: URL(string: "https://x.test/r")!), "release json newer")
+    check(UpdateChecker.evaluate(json: Data("{\"tag_name\":\"v1.1.1\"}".utf8), current: "1.1.1") == .upToDate, "release json same")
+    check(UpdateChecker.evaluate(json: Data("{}".utf8), current: "1.1.1") == .failed && UpdateChecker.evaluate(json: Data("x".utf8), current: "1.1.1") == .failed, "release json bad")
     print(bad == 0 ? "selftest OK" : "selftest FAILED")
     exit(bad == 0 ? 0 : 1)
 }

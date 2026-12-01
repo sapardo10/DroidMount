@@ -26,14 +26,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Preferences
 
-    private let autoMountKey = "autoMount"
     private let blockedKey = "blockedAutoMountSerials"
 
     /// Auto-mount newly attached devices. Default on — the point of a menu-bar
     /// drive agent is "plug in, it's there".
     private var autoMountEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: autoMountKey) as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: autoMountKey) }
+        get { Prefs.autoMount }
+        set { Prefs.autoMount = newValue }
     }
     /// Serials the user manually unmounted — skip auto-mounting them (until they
     /// physically reconnect, or the user mounts them again explicitly).
@@ -57,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mounter.onStateChange = { [weak self] s in self?.handleMountStateChange(s) }
         monitor.onPendingChange = { [weak self] in self?.rebuildMenu() }
         SetupWindowController.shared.onRefresh = { [weak self] in self?.rebuildMenu() }
+        SettingsWindowController.shared.onChange = { [weak self] in self?.rebuildMenu() }
         monitor.start()
         rebuildMenu()
         if !SetupWindowController.isCompleted { showSetupGuide() }
@@ -137,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !adopting && !quiet {
                 Notifier.shared.post("mounted", title: "DroidMount",
                                      message: MenuText.readyInFinder(phoneName(serial)))
+                if Prefs.showInFinder { mounter.revealInFinder() }
             }
         case .unmounted:
             if case .mounted(let serial) = lastMountState {
@@ -256,10 +257,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(actionItem("Dismiss Message", #selector(dismissNotice)))
         }
         menu.addItem(.separator())
-        if toolProblem != nil {
-            menu.addItem(actionItem("Setup Guide…", #selector(openSetupGuide)))
-            menu.addItem(.separator())
-        }
 
         let names = MenuText.names(monitor.devices)
         if monitor.devices.count == 1 {
@@ -278,17 +275,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
-        let auto = actionItem("Connect Automatically", #selector(toggleAutoMount))
-        auto.state = autoMountEnabled ? .on : .off
-        menu.addItem(auto)
-        if launchAtLoginAvailable() {
-            let login = actionItem("Launch at Login", #selector(toggleLaunchAtLogin))
-            login.state = launchAtLoginEnabled() ? .on : .off
-            menu.addItem(login)
-        }
-
+        menu.addItem(actionItem("Settings…", #selector(openSettings)))
+        menu.addItem(actionItem("Setup Guide…", #selector(openSetupGuide)))
+        menu.addItem(actionItem("Help", #selector(openHelp)))
+        menu.addItem(actionItem("Show Log", #selector(showLog)))
+        menu.addItem(actionItem("Check for Updates…", #selector(checkForUpdates)))
+        menu.addItem(actionItem("About DroidMount", #selector(showAbout)))
         menu.addItem(.separator())
-        if toolProblem == nil { menu.addItem(actionItem("Setup Guide…", #selector(openSetupGuide))) }
         let quit = actionItem("Quit DroidMount", #selector(quit))
         quit.keyEquivalent = "q"
         quit.keyEquivalentModifierMask = .command
@@ -380,24 +373,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SetupWindowController.shared.show(monitor: monitor)
     }
 
-    @objc private func toggleAutoMount() {
-        autoMountEnabled = !autoMountEnabled
-        rebuildMenu()
+    @objc private func openSettings() { SettingsWindowController.shared.show() }
+
+    @objc private func openHelp() { NSWorkspace.shared.open(UpdateChecker.helpURL) }
+
+    @objc private func showAbout() { AboutWindow.show() }
+
+    @objc private func showLog() {
+        let url = AboutInfo.logURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            alert("There is no log yet. It appears after DroidMount first connects a phone.")
+        }
     }
 
-    @objc private func toggleLaunchAtLogin() {
-        guard launchAtLoginAvailable() else { return }
-        let turningOn = !launchAtLoginEnabled()
-        do {
-            if turningOn {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
+    @objc private func checkForUpdates() {
+        UpdateChecker.check(current: AboutInfo.version) { [weak self] result in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            switch result {
+            case .upToDate:
+                self.alert("You're up to date. DroidMount \(AboutInfo.version) is the latest version.")
+            case .failed:
+                self.alert(UpdateChecker.failureText)
+            case .newer(let version, let page):
+                let a = NSAlert()
+                a.messageText = "DroidMount \(version) is available"
+                a.informativeText = "You have version \(AboutInfo.version)."
+                a.addButton(withTitle: "Download")
+                a.addButton(withTitle: "Not Now")
+                if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(page) }
             }
-            rebuildMenu()
-        } catch {
-            NSLog("DroidMount: launch at login failed: %@", error.localizedDescription)
-            alert("Couldn't change Launch at Login. You can change it in System Settings → General → Login Items.")
         }
     }
 
@@ -416,20 +423,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard a.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         bt.cancel()            // stops the adb children
         return .terminateNow
-    }
-
-    // MARK: - Launch at login (macOS 13+)
-
-    private func launchAtLoginAvailable() -> Bool {
-        if #available(macOS 13.0, *) { return true }
-        return false
-    }
-
-    private func launchAtLoginEnabled() -> Bool {
-        if #available(macOS 13.0, *) {
-            return SMAppService.mainApp.status == .enabled
-        }
-        return false
     }
 
     // MARK: - Bulk transfer (fast path, bypasses FUSE)

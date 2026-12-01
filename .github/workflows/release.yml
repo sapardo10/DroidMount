@@ -17,15 +17,6 @@ permissions:
 jobs:
   build-and-release:
     runs-on: macos-latest
-    env:
-      # Secrets are exposed here so steps can test `env.X != ''` (the secrets
-      # context is not usable in step `if:`). All six present = sign + notarize.
-      MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
-      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-      NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,11 +24,6 @@ jobs:
       - name: Read version
         id: version
         run: echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
-
-      - name: Install build dependencies
-        run: |
-          brew install pkg-config
-          brew install --cask macos-fuse-t/homebrew-cask/fuse-t
 
       - name: Install build dependencies
         run: |
@@ -68,6 +54,13 @@ jobs:
 
       - name: Signing enabled?
         id: signing
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
           if [ -n "$MACOS_CERT_P12_BASE64" ] && [ -n "$MACOS_CERT_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ] \
              && [ -n "$NOTARY_KEY_P8_BASE64" ] && [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER_ID" ]; then
@@ -78,7 +71,10 @@ jobs:
           fi
 
       - name: Import Developer ID certificate
-        if: env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_CERT_PASSWORD != '' && env.APPLE_TEAM_ID != '' && env.NOTARY_KEY_P8_BASE64 != '' && env.NOTARY_KEY_ID != '' && env.NOTARY_ISSUER_ID != ''
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         run: |
           KC="$RUNNER_TEMP/droidmount.keychain-db"
           KCPASS="$(uuidgen)"
@@ -95,7 +91,8 @@ jobs:
           echo "KEYCHAIN=$KC" >> "$GITHUB_ENV"
 
       - name: Sign app (Developer ID, hardened runtime)
-        if: env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_CERT_PASSWORD != '' && env.APPLE_TEAM_ID != '' && env.NOTARY_KEY_P8_BASE64 != '' && env.NOTARY_KEY_ID != '' && env.NOTARY_ISSUER_ID != ''
+        if: steps.signing.outputs.signed == 'true'
+        env:
         run: |
           APP=build/DroidMount.app
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
@@ -115,7 +112,11 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP"
 
       - name: Notarize and staple app
-        if: env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_CERT_PASSWORD != '' && env.APPLE_TEAM_ID != '' && env.NOTARY_KEY_P8_BASE64 != '' && env.NOTARY_KEY_ID != '' && env.NOTARY_ISSUER_ID != ''
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
           echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
           ditto -c -k --keepParent build/DroidMount.app "$RUNNER_TEMP/notarize.zip"
@@ -131,7 +132,11 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent build/DroidMount.app "DroidMount-v$V.zip"
 
       - name: Notarize and staple DMG
-        if: env.MACOS_CERT_P12_BASE64 != '' && env.MACOS_CERT_PASSWORD != '' && env.APPLE_TEAM_ID != '' && env.NOTARY_KEY_P8_BASE64 != '' && env.NOTARY_KEY_ID != '' && env.NOTARY_ISSUER_ID != ''
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
           V="${{ steps.version.outputs.version }}"
           xcrun notarytool submit "DroidMount-v$V.dmg" \

@@ -29,6 +29,58 @@ final class BulkTransfer {
     /// huge files see no change; many-file jobs see the biggest win.
     static let maxConcurrent = 4
 
+    /// How a job ended. Counts are top-level items (files or folders).
+    enum Outcome: Equatable {
+        case success
+        case cancelled(done: Int, total: Int, leftover: [String])
+        case disconnected(done: Int, total: Int)
+        case failed(String)
+    }
+
+    struct BatchResult {
+        var ok = false
+        var error: String? = nil
+        var bytes: Int64 = 0
+        var filesDone = 0
+        var leftover: [String] = []     // partial folders we could not safely remove
+    }
+
+    // MARK: - Plain-language messages (pure, unit-testable)
+
+    private static func items(_ n: Int) -> String { n == 1 ? "1 item" : "\(n) items" }
+
+    static func cancelMessage(done: Int, total: Int, leftover: [String] = []) -> String {
+        var m = "Copy cancelled \u{2014} \(done) of \(total) \(total == 1 ? "item was" : "items were") copied."
+        if !leftover.isEmpty {
+            m += " A partly copied folder may remain: \(leftover.joined(separator: ", "))."
+        }
+        return m
+    }
+
+    static func disconnectMessage(done: Int, total: Int) -> String {
+        "The phone was disconnected. \(done) of \(total) \(total == 1 ? "item was" : "items were") copied."
+    }
+
+    /// True when adb's error text means the device went away (cable pulled, USB reset).
+    static func isDisconnectError(_ text: String) -> Bool {
+        let t = text.lowercased()
+        return ["device offline", "no devices/emulators found", "device not found",
+                "no devices found", "protocol fault", "connection reset",
+                "error: closed", "device disconnected"].contains { t.contains($0) }
+            || (t.contains("device '") && t.contains("not found"))
+    }
+
+    /// True when osascript was refused permission to control Finder (error -1743).
+    static func isAutomationDenied(_ text: String) -> Bool {
+        let t = text.lowercased()
+        return t.contains("-1743") || t.contains("not authorized")
+    }
+
+    static let automationSettingsURL =
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+    static let automationDeniedMessage =
+        "DroidMount is not allowed to read your Finder selection. Open System Settings > Privacy & Security > Automation and turn on Finder under DroidMount, then try again."
+
     struct Item {
         let path: String            // source path (device-absolute or local POSIX)
         let totalBytes: Int64?      // known size in bytes, or nil if unknown
@@ -52,7 +104,7 @@ final class BulkTransfer {
     // MARK: - Finder selection
 
     /// Current Finder selection as POSIX paths (empty if none / Finder not scriptable).
-    static func finderSelection() -> [String] {
+    static func finderSelection() -> (paths: [String], denied: Bool) {
         let script = """
         set AppleScript's text item delimiters to linefeed
         tell application "Finder"
@@ -68,11 +120,16 @@ final class BulkTransfer {
         p.arguments = ["-e", script]
         let pipe = Pipe()
         p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return [] }
+        let errPipe = Pipe()
+        p.standardError = errPipe
+        do { try p.run() } catch { return ([], false) }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return out.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        let out = String(data: data, encoding: .utf8) ?? ""
+        let errText = String(data: errData, encoding: .utf8) ?? ""
+        let paths = out.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        return (paths, paths.isEmpty && p.terminationStatus != 0 && isAutomationDenied(errText))
     }
 
     /// Classify the selection relative to the mount boundary.
@@ -105,9 +162,9 @@ final class BulkTransfer {
              items: [String],
              destination: String,
              progress: @escaping (Int, Int, String, Int64, Int64?) -> Void,
-             completion: @escaping (String?) -> Void) {
+             completion: @escaping (Outcome) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            guard !self.cancelled else { completion(nil); return }
+            guard !self.cancelled else { completion(.cancelled(done: 0, total: items.count, leftover: [])); return }
 
             // Pre-compute byte totals (one adb call for phone files, local stat for
             // Mac files) so the progress bar knows the grand total up front.
@@ -126,7 +183,7 @@ final class BulkTransfer {
             // (single-source push would create it). Make sure it does.
             if direction == .macToPhone,
                let dirErr = self.ensureRemoteDir(destination) {
-                completion("Can't copy to \(destination) on the phone: \(dirErr)")
+                completion(.failed("Can't copy to \(destination) on the phone: \(dirErr)"))
                 return
             }
             // `adb pull` also wants an existing destination directory on the Mac.
@@ -138,7 +195,7 @@ final class BulkTransfer {
                         try FileManager.default.createDirectory(
                             atPath: destination, withIntermediateDirectories: true)
                     } catch {
-                        completion("Can't create destination \(destination): \(error.localizedDescription)")
+                        completion(.failed("Can't create destination \(destination): \(error.localizedDescription)"))
                         return
                     }
                 }
@@ -153,6 +210,7 @@ final class BulkTransfer {
             var completedBytes: Int64 = 0
             var inflightBytes: Int64 = 0  // partial bytes of running batches
             var firstError: String? = nil
+            var leftover: [String] = []
             var lastEmit = Date.distantPast
             var lastLabel = ""
             var finished = false
@@ -204,7 +262,7 @@ final class BulkTransfer {
 
                         var lastPolled: Int64 = 0
                         let pollLock = NSLock()   // poll() may come from two threads
-                        let (ok, error, copied) = self.runBatch(
+                        let result = self.runBatch(
                             direction, batches[idx], destination: destination) { bytes in
                             pollLock.lock()
                             let delta = bytes - lastPolled
@@ -221,11 +279,14 @@ final class BulkTransfer {
                         self.lock.lock()
                         inFlight -= 1
                         inflightBytes -= lastPolled
-                        if ok {
-                            completedBytes += copied
+                        if result.ok {
+                            completedBytes += result.bytes
                             doneItems += batches[idx].count
+                        } else {
+                            doneItems += result.filesDone   // files finished before the stop
+                            leftover += result.leftover
                         }
-                        if !ok, let error, firstError == nil { firstError = error }
+                        if !result.ok, let error = result.error, firstError == nil { firstError = error }
                         self.lock.unlock()
                         emit(true)
                     }
@@ -238,16 +299,25 @@ final class BulkTransfer {
             finished = true
             let finalBytes = completedBytes + inflightBytes
             let error = firstError
+            let (doneCount, left) = (doneItems, leftover)
             self.lock.unlock()
 
-            if self.cancelled {
-                progress(doneItems, total, "", finalBytes, grandTotal > 0 ? grandTotal : nil)
-                completion(nil)
+            if doneCount >= total && error == nil {
+                progress(total, total, "", finalBytes, grandTotal > 0 ? grandTotal : nil)
+                completion(.success)          // cancel came too late to matter
+            } else if self.cancelled {
+                progress(doneCount, total, "", finalBytes, grandTotal > 0 ? grandTotal : nil)
+                completion(.cancelled(done: doneCount, total: total, leftover: left))
             } else if let error {
-                completion(error)
+                NSLog("DroidMount transfer error: %@", error)   // raw adb text goes to the log only
+                if Self.isDisconnectError(error) {
+                    completion(.disconnected(done: doneCount, total: total))
+                } else {
+                    completion(.failed(error))
+                }
             } else {
                 progress(total, total, "", finalBytes, grandTotal > 0 ? grandTotal : nil)
-                completion(nil)
+                completion(.success)
             }
         }
     }
@@ -264,7 +334,7 @@ final class BulkTransfer {
     /// Returns (ok, errorMessage, bytesCopied). A cancelled transfer returns
     /// (false, nil, 0).
     private func runBatch(_ direction: Direction, _ batch: [Item], destination: String,
-                          poll: @escaping (Int64) -> Void) -> (Bool, String?, Int64) {
+                          poll: @escaping (Int64) -> Void) -> BatchResult {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: self.adb)
         let names = batch.map { ($0.path as NSString).lastPathComponent }
@@ -338,7 +408,7 @@ final class BulkTransfer {
 
         do { try p.run() } catch {
             err.fileHandleForReading.closeFile()
-            return (false, "Failed to launch adb: \(error.localizedDescription)", 0)
+            return BatchResult(error: "Failed to launch adb: \(error.localizedDescription)")
         }
         lock.lock()
         activeProcesses.append(p)
@@ -388,20 +458,53 @@ final class BulkTransfer {
         p.waitUntilExit()
         done.wait()
 
-        if self.cancelled { return (false, nil, 0) }
+        progressLock.lock()
+        let finished = completedSources
+        progressLock.unlock()
+        var result = BatchResult(filesDone: finished.count)
+
+        if self.cancelled || p.terminationStatus != 0 {
+            // The first item adb had not finished is the one that was in flight:
+            // remove its partial file; name it instead if it is a folder.
+            if let stuck = batch.first(where: { !finished.contains($0.path) }) {
+                result.leftover = removePartial(direction, stuck, destination: destination)
+            }
+        }
+        if self.cancelled { return result }
         if p.terminationStatus != 0 {
             errorLock.lock()
             let msg = String(data: errorData, encoding: .utf8) ?? ""
             errorLock.unlock()
             let first = names.first ?? "?"
-            return (false,
-                    "adb failed in a \(batch.count)-item batch (first: \(first)): " +
-                        msg.trimmingCharacters(in: .whitespacesAndNewlines),
-                    0)
+            result.error = "adb failed in a \(batch.count)-item batch (first: \(first)): " +
+                msg.trimmingCharacters(in: .whitespacesAndNewlines)
+            return result
         }
         // Trust the pre-computed sizes as the final count (bar clamps at max anyway).
         let finalBytes = batch.reduce(Int64(0)) { $0 + ($1.totalBytes ?? 0) }
-        return (true, nil, finalBytes)
+        result.ok = true
+        result.bytes = finalBytes
+        return result
+    }
+
+    /// Delete the half-copied target of an interrupted item. Returns the item's
+    /// name when it is a folder (merged into an existing tree, so not removed).
+    private func removePartial(_ direction: Direction, _ item: Item, destination: String) -> [String] {
+        let name = (item.path as NSString).lastPathComponent
+        let target = (destination as NSString).appendingPathComponent(name)
+        var isDir: ObjCBool = false
+        switch direction {
+        case .phoneToMac:
+            guard FileManager.default.fileExists(atPath: target, isDirectory: &isDir) else { return [] }
+            if isDir.boolValue { return [name] }
+            try? FileManager.default.removeItem(atPath: target)
+        case .macToPhone:
+            if FileManager.default.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue {
+                return [name]
+            }
+            _ = runShell("rm -f \(shellQuote(target))")
+        }
+        return []
     }
 
     func cancel() {

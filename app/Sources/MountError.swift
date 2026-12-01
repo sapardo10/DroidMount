@@ -42,7 +42,7 @@ enum RecoveryAction: Equatable {
 
 /// Retry decision after a failed or dropped mount. Pure, so dmtest can check it.
 enum RecoveryPolicy {
-    /// Total of the delays is 15 s: the drive is back within 15 s or the user is told.
+    /// The retry delays total 15 s; each attempt may add up to ~6.5 s on top of that.
     static let delays: [TimeInterval] = [1, 2, 3, 4, 5]
 
     /// `failures` counts failures in a row, including this one (first failure = 1).

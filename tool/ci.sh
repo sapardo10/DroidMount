@@ -10,4 +10,5 @@ T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 cp app/Sources/BulkTransfer.swift app/Sources/MountController.swift app/Sources/SetupCheck.swift app/Sources/MenuText.swift app/Sources/DeviceMonitor.swift app/Sources/MountError.swift app/Sources/UpdateChecker.swift "$T/"
 cp tests/dmtest.swift "$T/main.swift"
 swiftc -O -framework AppKit -o "$T/dmtest" "$T"/*.swift
+"$T/dmtest" --selftest
 echo "Local CI: PASS"

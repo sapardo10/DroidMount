@@ -45,6 +45,13 @@ final class BulkTransfer {
         var leftover: [String] = []     // partial folders we could not safely remove
     }
 
+    /// Cleanup rule for an interrupted batch. Pure, so dmtest can check it.
+    /// Only a target adb created itself may be deleted; anything that existed
+    /// before the batch started is the user's data and is never removed.
+    enum PartialCleanup {
+        static func shouldRemove(existedBefore: Bool) -> Bool { !existedBefore }
+    }
+
     // MARK: - Plain-language messages (pure, unit-testable)
 
     private static func items(_ n: Int) -> String { n == 1 ? "1 item" : "\(n) items" }
@@ -52,7 +59,7 @@ final class BulkTransfer {
     static func cancelMessage(done: Int, total: Int, leftover: [String] = []) -> String {
         var m = "Copy cancelled \u{2014} \(done) of \(total) \(total == 1 ? "item was" : "items were") copied."
         if !leftover.isEmpty {
-            m += " A partly copied folder may remain: \(leftover.joined(separator: ", "))."
+            m += " These may be incomplete or unchanged: \(leftover.joined(separator: ", "))."
         }
         return m
     }
@@ -350,6 +357,14 @@ final class BulkTransfer {
             // trailing slash would merge a directory's CONTENTS into dest instead.
             p.arguments = ["-s", self.serial, "push"] + batch.map(\.path) + [destination]
         }
+        // Record which destinations already exist, before adb touches anything.
+        let existedBefore: [Bool]
+        switch direction {
+        case .phoneToMac:
+            existedBefore = targets.map { FileManager.default.fileExists(atPath: $0) }
+        case .macToPhone:
+            existedBefore = self.remoteExists(targets)
+        }
         let err = Pipe()
         p.standardOutput = FileHandle.nullDevice
         p.standardError = err
@@ -427,8 +442,10 @@ final class BulkTransfer {
             Thread.sleep(forTimeInterval: 0.1)
             if self.cancelled {
                 p.terminate()
-                let deadline = Date().addingTimeInterval(2)
+                let deadline = Date().addingTimeInterval(3)
                 while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+                // adb ignored SIGTERM: force it so the window cannot hang on "Cancelling".
+                if p.isRunning { kill(p.processIdentifier, SIGKILL) }
                 break
             }
             guard Date().timeIntervalSince(lastMeasure) >= measureInterval else { continue }
@@ -466,8 +483,9 @@ final class BulkTransfer {
         if self.cancelled || p.terminationStatus != 0 {
             // The first item adb had not finished is the one that was in flight:
             // remove its partial file; name it instead if it is a folder.
-            if let stuck = batch.first(where: { !finished.contains($0.path) }) {
-                result.leftover = removePartial(direction, stuck, destination: destination)
+            if let stuckIdx = batch.firstIndex(where: { !finished.contains($0.path) }) {
+                result.leftover = removePartial(direction, batch[stuckIdx], destination: destination,
+                                                existedBefore: existedBefore[stuckIdx])
             }
         }
         if self.cancelled { return result }
@@ -478,6 +496,9 @@ final class BulkTransfer {
             let first = names.first ?? "?"
             result.error = "adb failed in a \(batch.count)-item batch (first: \(first)): " +
                 msg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !result.leftover.isEmpty {
+                result.error! += " These may be incomplete or unchanged: \(result.leftover.joined(separator: ", "))."
+            }
             return result
         }
         // Trust the pre-computed sizes as the final count (bar clamps at max anyway).
@@ -487,21 +508,25 @@ final class BulkTransfer {
         return result
     }
 
-    /// Delete the half-copied target of an interrupted item. Returns the item's
-    /// name when it is a folder (merged into an existing tree, so not removed).
-    private func removePartial(_ direction: Direction, _ item: Item, destination: String) -> [String] {
+    /// Delete the half-copied target of an interrupted item, but only when it did
+    /// not exist before the batch. Returns names left in place: folders (merged
+    /// into an existing tree) and files that pre-dated the batch (may be
+    /// incomplete or unchanged).
+    private func removePartial(_ direction: Direction, _ item: Item, destination: String,
+                               existedBefore: Bool) -> [String] {
         let name = (item.path as NSString).lastPathComponent
         let target = (destination as NSString).appendingPathComponent(name)
         var isDir: ObjCBool = false
         switch direction {
         case .phoneToMac:
             guard FileManager.default.fileExists(atPath: target, isDirectory: &isDir) else { return [] }
-            if isDir.boolValue { return [name] }
+            if isDir.boolValue || !PartialCleanup.shouldRemove(existedBefore: existedBefore) { return [name] }
             try? FileManager.default.removeItem(atPath: target)
         case .macToPhone:
             if FileManager.default.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue {
                 return [name]
             }
+            if !PartialCleanup.shouldRemove(existedBefore: existedBefore) { return [name] }
             _ = runShell("rm -f \(shellQuote(target))")
         }
         return []
@@ -551,6 +576,21 @@ final class BulkTransfer {
                 let pos = offset + idx - 1
                 result[pos] = (kind == "D") ? value * 1024 : value
             }
+        }
+        return result
+    }
+
+    /// Whether each DEVICE path exists, in input order. If the check fails the
+    /// answer is "exists": the safe side, so nothing is deleted later.
+    func remoteExists(_ paths: [String]) -> [Bool] {
+        var result = Array(repeating: true, count: paths.count)
+        for (offset, chunk) in Self.chunk(paths, size: 48).enumerated() {
+            let script = "for f in " + chunk.map(shellQuote).joined(separator: " ")
+                + "; do if [ -e \"$f\" ]; then echo 1; else echo 0; fi; done"
+            let (status, out) = self.runShell(script)
+            let lines = out.split(whereSeparator: \.isNewline).map(String.init)
+            guard status == 0, lines.count == chunk.count else { continue }
+            for (i, l) in lines.enumerated() { result[offset + i] = (l != "0") }
         }
         return result
     }

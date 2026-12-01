@@ -16,9 +16,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Latest message that could not be shown as a notification (denied): the
     /// menu shows the same text until the user dismisses it.
     private var suppressedNotice: String?
-    /// Consecutive failed mount attempts per serial (boot-race retries).
+    /// Consecutive failed mount attempts per serial (see RecoveryPolicy).
     private var mountFailures: [String: Int] = [:]
-    private static let maxMountRetries = 5
+    /// Phones whose mounted drive dropped and is being reconnected quietly.
+    private var dropped: Set<String> = []
+    /// Phone of the latest mount attempt (to clear a stale warning on unplug).
+    private var attemptSerial: String?
+    private let lastMountedKey = "lastMountedSerial"
 
     // MARK: - Preferences
 
@@ -60,7 +64,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Re-adopt a mount that was already active (app relaunched with the drive up).
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self, self.mounter.isMounted() else { return }
-            if let serial = self.monitor.devices.first?.serial {
+            // Pick the phone the running daemon serves, not just the first one.
+            let connected = self.monitor.devices.map(\.serial)
+            let saved = UserDefaults.standard.string(forKey: self.lastMountedKey)
+            if let serial = RecoveryPolicy.adoptSerial(fromDaemon: MountController.daemonSerial(),
+                                                       saved: saved, connected: connected) {
                 self.adoptInFlight = true   // suppress the "mounted" notification
                 self.mounter.adopt(serial: serial)
             } else {
@@ -71,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         transfer?.cancel()
-        if mounter.isMounted() { mounter.unmount() }
+        if mounter.isMounted() { mounter.unmountSync() }
     }
 
     // MARK: - Device / mount reactions
@@ -89,6 +97,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mountFailures[dev.serial] = nil
             if case .mounted(let s) = mounter.state, s == dev.serial {
                 mounter.unmount()   // state handler posts the disconnect notification
+            } else if attemptSerial == dev.serial {
+                // Retrying or failed for a phone that is now gone: back to "No phone connected".
+                switch mounter.state {
+                case .error, .recovering:
+                    if dropped.remove(dev.serial) != nil {
+                        Notifier.shared.post("disconnected", title: "DroidMount",
+                                             message: MenuText.unplugged(phoneName(dev.serial)))
+                    }
+                    mounter.reset()
+                default: break
+                }
             }
         }
 
@@ -111,7 +130,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch s {
         case .mounted(let serial):
             mountFailures[serial] = 0
-            if !adopting {
+            attemptSerial = serial
+            UserDefaults.standard.set(serial, forKey: lastMountedKey)
+            // A quiet reconnect after a drop says nothing; first mounts and adopts as before.
+            let quiet = dropped.remove(serial) != nil
+            if !adopting && !quiet {
                 Notifier.shared.post("mounted", title: "DroidMount",
                                      message: MenuText.readyInFinder(phoneName(serial)))
             }
@@ -129,37 +152,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                          message: MenuText.unplugged(name))
                 }
             }
-        case .error(let msg):
-            if case .mounted(let serial) = lastMountState {
-                // Mounted drive dropped underneath us (daemon died) — rare path.
-                Notifier.shared.post("disconnected", title: "DroidMount",
-                                     message: MenuText.unplugged(phoneName(serial)))
-            } else if SetupCheck.isToolProblem(msg) {
-                // Missing FUSE-T / adb: no retry; the menu header and Setup Guide explain it.
-                mountFailures.removeAll()
-            } else if let serial = lastSerialOfAttempt {
-                // A mount attempt failed. Retry silently while the device is
-                // connected (boot race: adb reports the device before /sdcard is
-                // ready); only notify once the retry budget is exhausted.
-                let n = (mountFailures[serial] ?? 0) + 1
-                mountFailures[serial] = n
-                if n < Self.maxMountRetries {
-                    scheduleMountRetry(serial)
-                } else {
-                    NSLog("DroidMount: mount failed after %d tries: %@", n, msg)
-                    Notifier.shared.post("mount-error", title: "DroidMount",
-                                         message: MenuText.mountFailed(phoneName(serial)))
-                }
-            } else {
-                // No serial (adb/daemon not found) — nothing to retry.
-                NSLog("DroidMount: mount failed: %@", msg)
-                Notifier.shared.post("mount-error", title: "DroidMount",
-                                     message: MenuText.plainMountError(msg))
-            }
-        case .mounting:
-            break
+        case .error(let err):
+            handleMountError(err)
+        case .mounting(let serial), .recovering(let serial):
+            attemptSerial = serial
         }
         rebuildMenu()
+    }
+
+    /// A mount attempt failed or the drive dropped: reconnect quietly, or tell the user.
+    private func handleMountError(_ err: MountError) {
+        let serial: String?
+        var wasMounted = false
+        switch lastMountState {
+        case .mounted(let s): serial = s; wasMounted = true
+        case .mounting(let s), .recovering(let s): serial = s
+        default: serial = attemptSerial
+        }
+        guard let serial else {
+            NSLog("DroidMount: mount failed: %@", String(describing: err))
+            if !err.isToolProblem {
+                Notifier.shared.post("mount-error", title: "DroidMount", message: err.sentence)
+            }
+            return
+        }
+        attemptSerial = serial
+        if wasMounted { dropped.insert(serial) }
+        let failures = (mountFailures[serial] ?? 0) + 1
+        mountFailures[serial] = failures
+        let connected = monitor.devices.contains { $0.serial == serial }
+        NSLog("DroidMount: mount error %@ (failure %d, phone connected: %d)",
+              String(describing: err), failures, connected ? 1 : 0)
+        switch RecoveryPolicy.decide(error: err, failures: failures, deviceConnected: connected) {
+        case .retry(let delay):
+            mounter.markRecovering(serial: serial)
+            scheduleMountRetry(serial, after: delay)
+        case .abandon:
+            if dropped.remove(serial) != nil {
+                Notifier.shared.post("disconnected", title: "DroidMount",
+                                     message: MenuText.unplugged(phoneName(serial)))
+            }
+            mounter.reset()
+        case .giveUp:
+            dropped.remove(serial)
+            Notifier.shared.post("mount-error", title: "DroidMount",
+                                 message: MenuText.mountFailed(phoneName(serial), err))
+        case .ignore:
+            dropped.remove(serial)
+            mountFailures[serial] = nil   // menu header and Setup Guide explain it
+        }
     }
 
     private func phoneName(_ serial: String) -> String {
@@ -177,18 +218,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var copying: Bool { transfer != nil || selectingDestination }
 
-    /// Serial of the attempt that just ended (nil when the failure is a tooling
-    /// error that never started an attempt for a device).
-    private var lastSerialOfAttempt: String? {
-        if case .mounting(let serial) = lastMountState { return serial }
-        return nil
-    }
-
-    private func scheduleMountRetry(_ serial: String) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+    private func scheduleMountRetry(_ serial: String, after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
-            guard self.monitor.devices.contains(where: { $0.serial == serial }) else { return }
-            if case .error = self.mounter.state { self.mounter.mount(serial: serial) }
+            // Only continue if nothing else happened meanwhile (unplug, eject, other mount).
+            guard case .recovering(let s) = self.mounter.state, s == serial else { return }
+            guard self.monitor.devices.contains(where: { $0.serial == serial }) else {
+                self.mounter.reset()
+                return
+            }
+            self.mounter.mount(serial: serial)
         }
     }
 
@@ -260,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func stateWord(_ serial: String) -> String {
         switch mounter.state {
         case .mounted(let s) where s == serial: return "in Finder"
-        case .mounting(let s) where s == serial: return "connecting"
+        case .mounting(let s) where s == serial, .recovering(let s) where s == serial: return "connecting"
         default: return "ready"
         }
     }
@@ -273,9 +312,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .mounted(let s) where s == device.serial:
             items.append(actionItem("Open “\(name)” in Finder", #selector(openFinder)))
             items.append(actionItem("Eject “\(name)”", #selector(unmount)))
-        case .mounting(let s) where s == device.serial:
+        case .mounting(let s) where s == device.serial, .recovering(let s) where s == device.serial:
             items.append(disabledItem("Connecting “\(name)”…"))
-        case .mounting:
+        case .mounting, .recovering:
             items.append(disabledItem("Wait for the other phone to finish connecting"))
         default:
             let title = mounter.state.isMounted
@@ -319,7 +358,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Switch: eject the current phone (and keep it from auto-reconnecting).
             if !blockedSerials.contains(old) { blockedSerials = blockedSerials + [old] }
             switching = true            // cleared by the state handler
-            mounter.unmount()
+            mounter.unmount { [weak self] in self?.mounter.mount(serial: serial) }
+            return
         }
         mounter.mount(serial: serial)
     }

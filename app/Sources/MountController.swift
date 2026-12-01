@@ -7,7 +7,8 @@ final class MountController {
         case unmounted
         case mounting(serial: String)
         case mounted(serial: String)
-        case error(String)
+        case recovering(serial: String)   // silent reconnect pending
+        case error(MountError)
     }
 
     private(set) var state: State = .unmounted
@@ -41,34 +42,76 @@ final class MountController {
 
     // MARK: - Mount / unmount
 
+    /// Serial queue for the blocking umount/diskutil calls (never on the main thread).
+    private let queue = DispatchQueue(label: "droidmount.mount")
+    private var epoch = 0            // bumped by unmount/abort so stale work gives up
+    private var unmounting = false
+
     /// Re-adopt a mount that is already active (e.g. the app was relaunched while
-    /// the drive was up). Best-effort serial attribution.
+    /// the drive was up).
     func adopt(serial: String) {
         guard daemon == nil, isMounted() else { return }
         setState(.mounted(serial: serial))
     }
 
-    func mount(serial: String) {
-        guard daemon == nil else { return }
-        // Missing tools fail at once with a plain sentence (no daemon launch, no retry).
-        if let problem = SetupCheck.toolProblem() {
-            setState(.error(problem)); return
+    /// Serial the running adbfs daemon was started for (read from its environment).
+    static func daemonSerial() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-axeww", "-o", "command="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let out = String(data: data, encoding: .utf8) ?? ""
+        for line in out.split(separator: "\n") {
+            if let s = RecoveryPolicy.serial(fromPsLine: String(line)) { return s }
         }
-        guard let adb = MountController.adbPath() else {
-            setState(.error(SetupCheck.adbSentence)); return
-        }
-        guard let adbfs = MountController.adbfsPath() else {
-            setState(.error("adbfs daemon not found")); return
-        }
+        return nil
+    }
 
-        // Clear a stale mount entry (orphaned daemon, previous run) before mounting.
-        if isMounted() { unmount() }
+    /// Back to idle after a failure whose phone is gone (clears the stale warning).
+    func reset() {
+        switch state {
+        case .error, .mounting, .recovering: setState(.unmounted)
+        default: break
+        }
+    }
+
+    /// A silent retry is pending for this phone.
+    func markRecovering(serial: String) {
+        setState(.recovering(serial: serial))
+    }
+
+    func mount(serial: String) {
+        guard daemon == nil, !unmounting else { return }
+        if case .mounting = state { return }
+        // Missing tools fail at once with a plain sentence (no daemon launch, no retry).
+        if !SetupCheck.fuseTInstalled() { setState(.error(.fuseTMissing)); return }
+        guard let adb = MountController.adbPath() else { setState(.error(.adbMissing)); return }
+        guard let adbfs = MountController.adbfsPath() else {
+            NSLog("DroidMount: adbfs daemon not found")
+            setState(.error(.daemonMissing)); return
+        }
 
         try? FileManager.default.createDirectory(
             atPath: MountController.mountPoint, withIntermediateDirectories: true)
-
         setState(.mounting(serial: serial))
+        epoch += 1
+        let myEpoch = epoch
+        // Clear a stale mount entry (orphaned daemon, previous run) off the main thread.
+        queue.async { [weak self] in
+            self?.umountBlocking()
+            DispatchQueue.main.async {
+                guard let self, self.epoch == myEpoch, self.daemon == nil else { return }
+                self.launch(serial: serial, adb: adb, adbfs: adbfs, epoch: myEpoch)
+            }
+        }
+    }
 
+    private func launch(serial: String, adb: String, adbfs: String, epoch myEpoch: Int) {
         let platformTools = (adb as NSString).deletingLastPathComponent
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: adbfs)
@@ -81,8 +124,7 @@ final class MountController {
         proc.environment = env
 
         // Log the daemon's stdout/stderr to ~/Library/Logs/DroidMount/daemon.log
-        // (fresh per mount attempt — the daemon logs every adb command it runs,
-        // so this is the ground truth for mount failures).
+        // (fresh per mount attempt: ground truth for mount failures).
         let logDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/DroidMount")
         try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
         let logPath = (logDir as NSString).appendingPathComponent("daemon.log")
@@ -96,11 +138,18 @@ final class MountController {
             proc.standardError = FileHandle.nullDevice
         }
 
-        proc.terminationHandler = { [weak self] _ in
+        proc.terminationHandler = { [weak self, weak proc] _ in
             DispatchQueue.main.async {
-                self?.daemon = nil
-                if case .mounted = self?.state { self?.setState(.unmounted) }
-                if case .mounting = self?.state { self?.setState(.error("daemon exited")) }
+                // Only a daemon we still own counts; one we stopped ourselves is ignored.
+                guard let self, let proc, self.daemon === proc else { return }
+                self.daemon = nil
+                NSLog("DroidMount: daemon exited (status %d)", proc.terminationStatus)
+                switch self.state {
+                case .mounted, .mounting:
+                    self.setState(.error(.daemonExited))
+                    self.queue.async { self.umountBlocking() }   // drop the stale mount entry
+                default: break
+                }
             }
         }
 
@@ -108,24 +157,30 @@ final class MountController {
             try proc.run()
             daemon = proc
         } catch {
-            setState(.error("launch failed: \(error.localizedDescription)"))
+            NSLog("DroidMount: launch failed: %@", error.localizedDescription)
+            setState(.error(.launchFailed))
             return
         }
 
         // Confirm the mount actually came up.
-        confirmMount(serial: serial, attempt: 0)
+        confirmMount(serial: serial, attempt: 0, epoch: myEpoch)
     }
 
-    private func confirmMount(serial: String, attempt: Int) {
+    private func confirmMount(serial: String, attempt: Int, epoch myEpoch: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.epoch == myEpoch, self.daemon != nil else { return }
             if self.isMounted() {
                 self.setState(.mounted(serial: serial))
-            } else if attempt < 12, self.daemon != nil {
-                self.confirmMount(serial: serial, attempt: attempt + 1)
-            } else if self.daemon != nil {
-                self.unmount()   // kill the stuck daemon so a retry can relaunch it
-                self.setState(.error("mount timed out"))
+            } else if attempt < 12 {
+                self.confirmMount(serial: serial, attempt: attempt + 1, epoch: myEpoch)
+            } else {
+                // Kill the stuck daemon so a retry can relaunch it.
+                NSLog("DroidMount: mount timed out")
+                let d = self.daemon
+                self.daemon = nil
+                d?.terminate()
+                self.queue.async { self.umountBlocking() }
+                self.setState(.error(.timeout))
             }
         }
     }
@@ -137,14 +192,16 @@ final class MountController {
         let pipe = Pipe()
         p.standardOutput = pipe
         try? p.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let out = String(data: data, encoding: .utf8) ?? ""
         // FUSE-T mounts show as: fuse-t:/DroidMount on /Users/.../DroidMount (nfs,...)
         return out.contains(" \(MountController.mountPoint) ")
     }
 
-    func unmount() {
-        // Unmounting causes the foreground daemon to exit on its own.
+    /// Blocking umount (+ forced diskutil fallback). Call off the main thread, or at quit.
+    private func umountBlocking() {
+        guard isMounted() else { return }
         let umount = Process()
         umount.executableURL = URL(fileURLWithPath: "/sbin/umount")
         umount.arguments = [MountController.mountPoint]
@@ -157,9 +214,33 @@ final class MountController {
             try? force.run()
             force.waitUntilExit()
         }
+    }
+
+    /// Unmount without blocking the main thread. `then` runs on main when done.
+    func unmount(then: (() -> Void)? = nil) {
+        guard !unmounting else { return }
+        unmounting = true
+        epoch += 1
+        let d = daemon
+        daemon = nil
+        queue.async { [weak self] in
+            self?.umountBlocking()
+            DispatchQueue.main.async {
+                d?.terminate()
+                self?.unmounting = false
+                self?.setState(.unmounted)
+                then?()
+            }
+        }
+    }
+
+    /// Blocking variant for app quit only.
+    func unmountSync() {
+        epoch += 1
+        queue.sync { umountBlocking() }
         daemon?.terminate()
         daemon = nil
-        setState(.unmounted)
+        state = .unmounted
     }
 
     func revealInFinder() {

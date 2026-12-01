@@ -12,6 +12,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastDevices: [Device] = []
     private var lastMountState: MountController.State = .unmounted
     private var adoptInFlight = false
+    private var switching = false   // suppress the "removed from Finder" notice on a switch
+    /// Latest message that could not be shown as a notification (denied): the
+    /// menu shows the same text until the user dismisses it.
+    private var suppressedNotice: String?
     /// Consecutive failed mount attempts per serial (boot-race retries).
     private var mountFailures: [String: Int] = [:]
     private static let maxMountRetries = 5
@@ -38,13 +42,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)   // menu-bar agent, no Dock icon
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "iphone.gen3",
-                                   accessibilityDescription: "DroidMount")
-            button.image?.isTemplate = true
-        }
+        updateIcon(.noPhone)
 
         Notifier.shared.requestAuthorization()
+        Notifier.shared.onSuppressed = { [weak self] text in
+            self?.suppressedNotice = text
+            self?.rebuildMenu()
+        }
         monitor.onChange = { [weak self] new in self?.handleDeviceChange(new) }
         mounter.onStateChange = { [weak self] s in self?.handleMountStateChange(s) }
         monitor.onPendingChange = { [weak self] in self?.rebuildMenu() }
@@ -108,27 +112,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .mounted(let serial):
             mountFailures[serial] = 0
             if !adopting {
-                let name = monitor.devices.first { $0.serial == serial }?.model ?? serial
                 Notifier.shared.post("mounted", title: "DroidMount",
-                                     message: "“\(name)” is mounted at ~/DroidMount (read/write).")
+                                     message: MenuText.readyInFinder(phoneName(serial)))
             }
         case .unmounted:
             if case .mounted(let serial) = lastMountState {
-                let name = monitor.devices.first { $0.serial == serial }?.model ?? serial
+                let name = phoneName(serial)
                 if monitor.devices.contains(where: { $0.serial == serial }) {
-                    Notifier.shared.post("unmounted", title: "DroidMount",
-                                         message: "“\(name)” was unmounted.")
+                    if !switching {
+                        Notifier.shared.post("unmounted", title: "DroidMount",
+                                             message: MenuText.ejected(name))
+                    }
+                    switching = false
                 } else {
                     Notifier.shared.post("disconnected", title: "DroidMount",
-                                         message: "“\(name)” disconnected — drive unmounted.")
+                                         message: MenuText.unplugged(name))
                 }
             }
         case .error(let msg):
             if case .mounted(let serial) = lastMountState {
                 // Mounted drive dropped underneath us (daemon died) — rare path.
-                let name = monitor.devices.first { $0.serial == serial }?.model ?? serial
                 Notifier.shared.post("disconnected", title: "DroidMount",
-                                     message: "“\(name)” disconnected — drive unmounted.")
+                                     message: MenuText.unplugged(phoneName(serial)))
             } else if SetupCheck.isToolProblem(msg) {
                 // Missing FUSE-T / adb: no retry; the menu header and Setup Guide explain it.
                 mountFailures.removeAll()
@@ -141,19 +146,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if n < Self.maxMountRetries {
                     scheduleMountRetry(serial)
                 } else {
-                    let name = monitor.devices.first { $0.serial == serial }?.model ?? serial
-                    Notifier.shared.post("mount-error", title: "DroidMount: mount failed",
-                                         message: "\(msg) (tried \(n) times). Retry from the menu or reconnect the device.")
+                    NSLog("DroidMount: mount failed after %d tries: %@", n, msg)
+                    Notifier.shared.post("mount-error", title: "DroidMount",
+                                         message: MenuText.mountFailed(phoneName(serial)))
                 }
             } else {
                 // No serial (adb/daemon not found) — nothing to retry.
-                Notifier.shared.post("mount-error", title: "DroidMount: mount failed", message: msg)
+                NSLog("DroidMount: mount failed: %@", msg)
+                Notifier.shared.post("mount-error", title: "DroidMount",
+                                     message: MenuText.plainMountError(msg))
             }
         case .mounting:
             break
         }
         rebuildMenu()
     }
+
+    private func phoneName(_ serial: String) -> String {
+        MenuText.names(monitor.devices)[serial] ?? "Your phone"
+    }
+
+    private func updateIcon(_ state: IconState) {
+        guard let button = statusItem.button else { return }
+        let img = NSImage(systemSymbolName: state.symbol, accessibilityDescription: state.label)
+            ?? NSImage(systemSymbolName: "iphone.gen3", accessibilityDescription: state.label)
+        img?.isTemplate = true
+        button.image = img
+        button.toolTip = state.label
+    }
+
+    private var copying: Bool { transfer != nil || selectingDestination }
 
     /// Serial of the attempt that just ended (nil when the failure is a tooling
     /// error that never started an attempt for a device).
@@ -173,56 +195,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Menu
 
     private func rebuildMenu() {
+        let toolProblem = SetupCheck.toolProblem()
+        let icon = MenuText.iconState(toolProblem: toolProblem, mount: mounter.state,
+                                      devices: monitor.devices, pending: monitor.pending,
+                                      copying: copying)
+        updateIcon(icon)
+
         let menu = NSMenu()
-        menu.addItem(statusHeader())
+        menu.addItem(disabledItem(MenuText.header(toolProblem: toolProblem, mount: mounter.state,
+                                                  devices: monitor.devices, pending: monitor.pending,
+                                                  copying: copying)))
+        // Pending phones (not ready) and any message hidden by denied notifications.
+        for p in monitor.pending {
+            if let sentence = SetupCheck.phoneProblem(p.state),
+               !(monitor.devices.isEmpty && monitor.pending.first == p) {
+                menu.addItem(disabledItem("⚠ " + sentence))
+            }
+        }
+        if let notice = suppressedNotice {
+            menu.addItem(disabledItem("⚠ " + notice))
+            menu.addItem(actionItem("Dismiss Message", #selector(dismissNotice)))
+        }
         menu.addItem(.separator())
-        // Missing FUSE-T / adb: the setup guide is the next action.
-        let setupFirst = SetupCheck.toolProblem() != nil
-        if setupFirst {
+        if toolProblem != nil {
             menu.addItem(actionItem("Setup Guide…", #selector(openSetupGuide)))
             menu.addItem(.separator())
         }
 
-        switch mounter.state {
-        case .mounted(let serial):
-            let name = monitor.devices.first { $0.serial == serial }?.model ?? serial
-            menu.addItem(actionItem("Open “\(name)” in Finder", #selector(openFinder)))
-            let path = NSMenuItem(title: "  ~/DroidMount", action: nil, keyEquivalent: "")
-            path.isEnabled = false
-            menu.addItem(path)
-            menu.addItem(actionItem("Unmount", #selector(unmount)))
-
-        case .mounting(let serial):
-            let item = NSMenuItem(title: "Mounting \(serial)…", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-
-        default: // unmounted / error
-            if monitor.devices.isEmpty {
-                let item = NSMenuItem(title: "Enable USB Debugging on your phone",
-                                      action: nil, keyEquivalent: "")
-                item.isEnabled = false
-                menu.addItem(item)
-            } else {
-                for device in monitor.devices {
-                    let item = actionItem("Mount “\(device.model)”", #selector(mountDevice(_:)))
-                    item.representedObject = device.serial
-                    menu.addItem(item)
-                }
+        let names = MenuText.names(monitor.devices)
+        if monitor.devices.count == 1 {
+            for item in phoneItems(monitor.devices[0], names: names) { menu.addItem(item) }
+        } else {
+            // Several phones: each one listed with its state and its own submenu.
+            for device in monitor.devices {
+                let name = names[device.serial] ?? device.model
+                let top = NSMenuItem(title: "\(name) — \(stateWord(device.serial))",
+                                     action: nil, keyEquivalent: "")
+                let sub = NSMenu()
+                for item in phoneItems(device, names: names) { sub.addItem(item) }
+                top.submenu = sub
+                menu.addItem(top)
             }
         }
 
-        if !monitor.devices.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(actionItem("Send Finder Selection (fast)…", #selector(sendFinderSelection)))
-            let hint = NSMenuItem(title: "  phone files → Mac · Mac files → phone",
-                                  action: nil, keyEquivalent: "")
-            hint.isEnabled = false
-            menu.addItem(hint)
-        }
-
         menu.addItem(.separator())
-        let auto = actionItem("Auto-Mount on Connect", #selector(toggleAutoMount))
+        let auto = actionItem("Connect Automatically", #selector(toggleAutoMount))
         auto.state = autoMountEnabled ? .on : .off
         menu.addItem(auto)
         if launchAtLoginAvailable() {
@@ -232,7 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
-        if !setupFirst { menu.addItem(actionItem("Setup Guide…", #selector(openSetupGuide))) }
+        if toolProblem == nil { menu.addItem(actionItem("Setup Guide…", #selector(openSetupGuide))) }
         let quit = actionItem("Quit DroidMount", #selector(quit))
         quit.keyEquivalent = "q"
         quit.keyEquivalentModifierMask = .command
@@ -240,42 +257,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
-    private func statusHeader() -> NSMenuItem {
-        let title: String
-        var busy = false
+    private func stateWord(_ serial: String) -> String {
         switch mounter.state {
-        case .mounted, .mounting: busy = true
-        default: break
+        case .mounted(let s) where s == serial: return "in Finder"
+        case .mounting(let s) where s == serial: return "connecting"
+        default: return "ready"
         }
-        if !busy, let problem = SetupCheck.toolProblem() {
-            let item = NSMenuItem(title: "⚠ \(problem)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            return item
-        }
-        if !busy, monitor.devices.isEmpty, let p = monitor.pending.first,
-           let sentence = SetupCheck.phoneProblem(p.state) {
-            let item = NSMenuItem(title: "⚠ \(sentence)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            return item
-        }
+    }
+
+    /// Actions for one phone: show in Finder / open / eject, and copy files.
+    private func phoneItems(_ device: Device, names: [String: String]) -> [NSMenuItem] {
+        let name = names[device.serial] ?? device.model
+        var items: [NSMenuItem] = []
         switch mounter.state {
-        case .mounted(let serial):
-            let name = monitor.devices.first { $0.serial == serial }?.model ?? serial
-            title = "● Mounted: \(name)"
-        case .mounting(let serial):
-            title = "○ Mounting \(serial)…"
-        case .error(let msg):
-            title = "⚠ \(msg)"
-        case .unmounted:
-            switch monitor.devices.count {
-            case 0: title = "No device connected"
-            case 1: title = "Ready: \(monitor.devices[0].model)"
-            default: title = "\(monitor.devices.count) devices connected"
-            }
+        case .mounted(let s) where s == device.serial:
+            items.append(actionItem("Open “\(name)” in Finder", #selector(openFinder)))
+            items.append(actionItem("Eject “\(name)”", #selector(unmount)))
+        case .mounting(let s) where s == device.serial:
+            items.append(disabledItem("Connecting “\(name)”…"))
+        case .mounting:
+            items.append(disabledItem("Wait for the other phone to finish connecting"))
+        default:
+            let title = mounter.state.isMounted
+                ? "Switch to “\(name)” in Finder" : "Show “\(name)” in Finder"
+            let item = actionItem(title, #selector(mountDevice(_:)))
+            item.representedObject = device.serial
+            items.append(item)
         }
+        let copy = actionItem("Copy Selected Files…", #selector(sendFinderSelection(_:)))
+        copy.representedObject = device.serial
+        copy.toolTip = MenuText.copyExplanation
+        items.append(copy)
+        items.append(disabledItem("  Select files in Finder first: phone → Mac or Mac → phone"))
+        return items
+    }
+
+    private func disabledItem(_ title: String) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.isEnabled = false
         return item
+    }
+
+    @objc private func dismissNotice() {
+        suppressedNotice = nil
+        rebuildMenu()
     }
 
     private func actionItem(_ title: String, _ sel: Selector) -> NSMenuItem {
@@ -290,6 +315,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let serial = sender.representedObject as? String else { return }
         blockedSerials = blockedSerials.filter { $0 != serial }   // explicit mount wins
         mountFailures[serial] = 0
+        if case .mounted(let old) = mounter.state, old != serial {
+            // Switch: eject the current phone (and keep it from auto-reconnecting).
+            if !blockedSerials.contains(old) { blockedSerials = blockedSerials + [old] }
+            switching = true            // cleared by the state handler
+            mounter.unmount()
+        }
         mounter.mount(serial: serial)
     }
 
@@ -325,7 +356,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             rebuildMenu()
         } catch {
-            alert("Couldn't update Launch at Login: \(error.localizedDescription)")
+            NSLog("DroidMount: launch at login failed: %@", error.localizedDescription)
+            alert("Couldn't change Launch at Login. You can change it in System Settings → General → Login Items.")
         }
     }
 
@@ -362,14 +394,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Bulk transfer (fast path, bypasses FUSE)
 
-    @objc private func sendFinderSelection() {
+    @objc private func sendFinderSelection(_ sender: NSMenuItem) {
+        sendFinderSelection(serial: sender.representedObject as? String)
+    }
+
+    private func sendFinderSelection(serial chosen: String?) {
         // A copy is already running: show its window, never start a second job.
         if transfer != nil || selectingDestination {
             progressWin?.show()
             return
         }
-        guard let serial = activeSerial() else { alert("Connect a device first."); return }
-        guard let bt = BulkTransfer(serial: serial) else { alert(SetupCheck.adbSentence); return }
+        guard let serial = chosen ?? activeSerial() else { alert("Plug in your phone first."); return }
+        guard var bt = BulkTransfer(serial: serial) else { alert(SetupCheck.adbSentence); return }
 
         let selection = BulkTransfer.finderSelection()
         if selection.denied { showAutomationDenied(); return }
@@ -379,13 +415,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .mixed:
             alert("Your selection mixes phone and Mac files. Select one side or the other.")
         case .phone(let devicePaths):
+            // Files inside the Finder drive live on the phone that is mounted.
+            if case .mounted(let m) = mounter.state, m != serial, let other = BulkTransfer(serial: m) {
+                bt = other
+            }
             guard let dest = chooseMacFolder() else { return }
             startTransfer(bt, .phoneToMac, items: devicePaths, dest: dest, verb: "Copying to Mac")
         case .mac(let localPaths):
             selectingDestination = true
-            choosePhoneFolder { [weak self] dest in
+            rebuildMenu()
+            choosePhoneFolder(serial: serial) { [weak self] dest in
                 guard let self else { return }
                 self.selectingDestination = false
+                self.rebuildMenu()
                 guard let dest = dest else { return }
                 self.startTransfer(bt, .macToPhone, items: localPaths, dest: dest, verb: "Copying to phone")
             }
@@ -400,6 +442,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         transfer = bt
         progressWin = win
         win.show()
+        rebuildMenu()
         bt.run(direction: dir, items: items, destination: dest,
                progress: { done, total, label, bytes, totalBytes in
                    win.update(done: done, total: total, label: label,
@@ -409,6 +452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    DispatchQueue.main.async {
                        self?.transfer = nil
                        self?.progressWin = nil
+                       self?.rebuildMenu()
                        switch outcome {
                        case .failed, .cancelled, .disconnected:
                            let (text, title): (String, String)
@@ -420,8 +464,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                text = BulkTransfer.disconnectMessage(done: d, total: t)
                                title = "DroidMount: copy stopped"
                            case .failed(let e):
-                               text = e
-                               title = "DroidMount: transfer failed"
+                               NSLog("DroidMount: transfer failed: %@", e)
+                               text = MenuText.transferFailed
+                               title = "DroidMount: copy failed"
                            case .success:
                                return
                            }
@@ -460,12 +505,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Ask for a phone destination, listing the REAL top-level folders on the device
     /// (fetched over adb) so the combo box matches what's actually there.
-    private func choosePhoneFolder(_ completion: @escaping (String?) -> Void) {
+    private func choosePhoneFolder(serial: String, _ completion: @escaping (String?) -> Void) {
         let fallback = [
             "/sdcard/Download", "/sdcard/DCIM/Camera", "/sdcard/Movies",
             "/sdcard/Pictures", "/sdcard/Music",
         ]
-        guard let serial = activeSerial(), let adb = MountController.adbPath() else {
+        guard let adb = MountController.adbPath() else {
             presentPhoneFolderPicker(fallback, completion: completion)
             return
         }

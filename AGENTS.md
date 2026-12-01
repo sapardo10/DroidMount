@@ -145,7 +145,7 @@ B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp
 ./build.sh && ./app/build_app.sh                                          # rebuild daemon + app
 ```
 Finder compatibility no-ops: `._*` AppleDouble sidecars created through the mount are
-swallowed (in-memory set of fake 0-byte files; unlink/rename of those is a no-op); real
+swallowed (in-memory only, bytes kept because macOS stores xattrs in them; unlink/rename of those is a no-op); real
 `._*` files already on the phone behave normally. chmod/chown/chflags/set*time and
 setxattr/removexattr succeed as no-ops.
 Upstream pin: commit `277c088` (as committed in the outer repo's initial commit `636377f`).

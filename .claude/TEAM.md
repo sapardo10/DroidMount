@@ -8,7 +8,7 @@ Shared model: `~/.claude/team-kit/README.md` and `LEARNINGS.md`. This file holds
 ## Hard rules
 - Pure-Go go-fuse cannot use FUSE-T (it opens a kernel device). The daemon stays libfuse C++; `vendor/_adbfs-go-fallback` is macFUSE-only Plan B.
 - FUSE-T needs `create` AND `statfs` in the daemon (statfs reports `/sdcard`, not `/`). After editing `vendor/adbfs-rootless/adbfs.cpp`, regenerate `patches/adbfs-rootless-fuse-t.patch` as a diff against the pristine upstream file (`git show 636377f:vendor/adbfs-rootless/adbfs.cpp`, blob `018e535`) via a temp file, verify it applies and matches, then move it into place (exact command in `CLAUDE.md` "Modifying the vendored daemon"). Never `git -C vendor/adbfs-rootless diff`: there is no nested `.git`, so it diffs the outer repo. Rebuild daemon + app. Upstream pin `277c088`.
-- Daemon swallows `._*` sidecars created through the mount (in-memory set, fake 0-byte files); real `._*` files on the phone behave normally. chmod/chown/chflags/set*time/setxattr are no-ops.
+- Daemon swallows `._*` sidecars created through the mount (in-memory only, never on the phone; their bytes are kept because macOS stores xattrs in them on this NFS mount); real `._*` files on the phone behave normally. chmod/chown/chflags/set*time/setxattr are no-ops.
 - Device selection is `ANDROID_SERIAL` + platform-tools on PATH, no daemon patch. The app passes `-o rootdir=/sdcard`.
 - SourceKit "cannot find X in scope" warnings across files are artifacts; trust `swiftc` via the build.
 - Daemon changes are verified on a device against `adb` ground truth: mount, create/modify/rename/delete through the mount, confirm with `adb shell`, `df -h` shows real `/sdcard`, unmount leaves `mount | grep DroidMount` empty.

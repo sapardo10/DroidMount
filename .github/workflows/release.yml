@@ -41,7 +41,7 @@ jobs:
       - name: Bundle adb (platform-tools, pinned)
         env:
           PT_VERSION: "37.0.3"
-          PINNED_SHA256: ""   # OWNER: fill in the SHA-256 of platform-tools_r37.0.3-darwin.zip
+          PINNED_SHA256: "df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6"   # SHA-256 of platform-tools_r37.0.3-darwin.zip, computed 2026-12-01 from the official URL
         run: |
           [ -n "$PINNED_SHA256" ] || { echo "PINNED_SHA256 is empty: refusing to bundle unverified adb"; exit 1; }
           D="$RUNNER_TEMP/pt"; mkdir -p "$D"

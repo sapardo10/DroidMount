@@ -30,19 +30,30 @@ enum SetupCheck {
         return FileManager.default.fileExists(atPath: fuseLibPath)
     }
 
-    /// Fixed locations, then PATH, then common Homebrew/SDK locations.
+    /// Pure resolver: first executable system candidate wins, else the bundled adb, else nil.
+    static func resolveAdb(system: [String], bundled: String?, isExecutable: (String) -> Bool) -> String? {
+        if let hit = system.first(where: isExecutable) { return hit }
+        if let b = bundled, isExecutable(b) { return b }
+        return nil
+    }
+
+    /// adb shipped inside the app bundle (Contents/Resources/adb), if any.
+    static func bundledAdbPath() -> String? {
+        Bundle.main.resourcePath.map { ($0 as NSString).appendingPathComponent("adb") }
+    }
+
+    /// System adb first (PATH, Homebrew, Android SDK, /usr/local), then the bundled one.
+    /// DM_FAKE_NO_ADB=1 simulates no adb at all, bundled included.
     static func findAdb() -> String? {
         if fake("DM_FAKE_NO_ADB") { return nil }
         let env = ProcessInfo.processInfo.environment
         let home = NSHomeDirectory()
-        var candidates = [
-            "\(home)/Library/Android/sdk/platform-tools/adb",
+        var candidates = (env["PATH"] ?? "").split(separator: ":").map { "\($0)/adb" }
+        candidates += [
             "/opt/homebrew/bin/adb",
+            "\(home)/Library/Android/sdk/platform-tools/adb",
             "/usr/local/bin/adb",
             "/usr/bin/adb",
-        ]
-        candidates += (env["PATH"] ?? "").split(separator: ":").map { "\($0)/adb" }
-        candidates += [
             "/opt/homebrew/share/android-commandlinetools/platform-tools/adb",
             "/usr/local/share/android-commandlinetools/platform-tools/adb",
             "/opt/homebrew/Caskroom/android-platform-tools/platform-tools/adb",
@@ -50,7 +61,9 @@ enum SetupCheck {
         for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
             if let sdk = env[key], !sdk.isEmpty { candidates.append("\(sdk)/platform-tools/adb") }
         }
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        return resolveAdb(system: candidates, bundled: bundledAdbPath()) {
+            FileManager.default.isExecutableFile(atPath: $0)
+        }
     }
 
     /// Plain sentence for a missing tool (FUSE-T first), or nil when both exist.

@@ -49,10 +49,22 @@ jobs:
       - name: Local CI (tool/ci.sh)
         run: tool/ci.sh
 
-      # PLACEHOLDER (DM-11): download Google platform-tools (adb) from the
-      # official URL at a pinned version, verify its SHA-256, and copy adb into
-      # DroidMount.app/Contents/Resources BEFORE the signing step below, so it
-      # is signed and notarized with the app. Not implemented yet.
+      # DM-11: bundle Google platform-tools adb. Official URL only, pinned version
+      # and SHA-256. PINNED_SHA256 must be set by the owner (Google publishes no
+      # checksum; compute it once from the official zip). Empty/mismatch fails.
+      - name: Bundle adb (platform-tools, pinned)
+        env:
+          PT_VERSION: "37.0.3"
+          PINNED_SHA256: ""   # OWNER: fill in the SHA-256 of platform-tools_r37.0.3-darwin.zip
+        run: |
+          [ -n "$PINNED_SHA256" ] || { echo "PINNED_SHA256 is empty: refusing to bundle unverified adb"; exit 1; }
+          D="$RUNNER_TEMP/pt"; mkdir -p "$D"
+          curl -fsSL -o "$D/pt.zip" "https://dl.google.com/android/repository/platform-tools_r${PT_VERSION}-darwin.zip"
+          echo "$PINNED_SHA256  $D/pt.zip" | shasum -a 256 -c -
+          unzip -q "$D/pt.zip" -d "$D"
+          DM_ADB_DIR="$D/platform-tools" app/build_app.sh
+          test -x build/DroidMount.app/Contents/Resources/adb
+          test -f build/DroidMount.app/Contents/Resources/NOTICE-adb.txt
 
       - name: Signing enabled?
         id: signing
@@ -93,6 +105,11 @@ jobs:
           # (adbfs loads the FUSE-T dylib, signed by another team).
           codesign --force --timestamp --options runtime --entitlements "$ENT" \
             --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP/Contents/Resources/adbfs"
+          # Bundled adb (Google binary, re-signed with our identity, no entitlements needed).
+          if [ -f "$APP/Contents/Resources/adb" ]; then
+            codesign --force --timestamp --options runtime \
+              --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP/Contents/Resources/adb"
+          fi
           codesign --force --timestamp --options runtime --entitlements "$ENT" \
             --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"

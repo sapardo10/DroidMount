@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let mounter = MountController()
     private var transfer: BulkTransfer?      // retained during an active transfer
     private var progressWin: ProgressWindow?
+    private var selectingDestination = false  // phone-folder picker is open
 
     private var lastDevices: [Device] = []
     private var lastMountState: MountController.State = .unmounted
@@ -65,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        transfer?.cancel()
         if mounter.isMounted() { mounter.unmount() }
     }
 
@@ -328,8 +330,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() {
-        if mounter.isMounted() { mounter.unmount() }
-        NSApp.terminate(nil)
+        NSApp.terminate(nil)     // applicationShouldTerminate asks first if a copy is running
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let bt = transfer else { return .terminateNow }
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "A copy is in progress. Quit anyway?"
+        a.informativeText = "Items not yet copied will be left out."
+        a.addButton(withTitle: "Quit")
+        a.addButton(withTitle: "Keep Copying")
+        guard a.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        bt.cancel()            // stops the adb children
+        return .terminateNow
     }
 
     // MARK: - Launch at login (macOS 13+)
@@ -349,10 +363,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Bulk transfer (fast path, bypasses FUSE)
 
     @objc private func sendFinderSelection() {
+        // A copy is already running: show its window, never start a second job.
+        if transfer != nil || selectingDestination {
+            progressWin?.show()
+            return
+        }
         guard let serial = activeSerial() else { alert("Connect a device first."); return }
         guard let bt = BulkTransfer(serial: serial) else { alert(SetupCheck.adbSentence); return }
 
-        switch bt.classify(BulkTransfer.finderSelection()) {
+        let selection = BulkTransfer.finderSelection()
+        if selection.denied { showAutomationDenied(); return }
+        switch bt.classify(selection.paths) {
         case .empty:
             alert("Select files in Finder first.\n\n• Phone → Mac: select items inside the mounted phone.\n• Mac → Phone: select files in any Mac folder.")
         case .mixed:
@@ -361,8 +382,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let dest = chooseMacFolder() else { return }
             startTransfer(bt, .phoneToMac, items: devicePaths, dest: dest, verb: "Copying to Mac")
         case .mac(let localPaths):
+            selectingDestination = true
             choosePhoneFolder { [weak self] dest in
-                guard let self, let dest = dest else { return }
+                guard let self else { return }
+                self.selectingDestination = false
+                guard let dest = dest else { return }
                 self.startTransfer(bt, .macToPhone, items: localPaths, dest: dest, verb: "Copying to phone")
             }
         }
@@ -381,16 +405,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    win.update(done: done, total: total, label: label,
                               bytes: bytes, totalBytes: totalBytes)
                },
-               completion: { [weak self] err in
+               completion: { [weak self] outcome in
                    DispatchQueue.main.async {
                        self?.transfer = nil
                        self?.progressWin = nil
-                       if let err = err {
+                       switch outcome {
+                       case .failed, .cancelled, .disconnected:
+                           let (text, title): (String, String)
+                           switch outcome {
+                           case .cancelled(let d, let t, let left):
+                               text = BulkTransfer.cancelMessage(done: d, total: t, leftover: left)
+                               title = "DroidMount: copy cancelled"
+                           case .disconnected(let d, let t):
+                               text = BulkTransfer.disconnectMessage(done: d, total: t)
+                               title = "DroidMount: copy stopped"
+                           case .failed(let e):
+                               text = e
+                               title = "DroidMount: transfer failed"
+                           case .success:
+                               return
+                           }
                            win.finish()
-                           Notifier.shared.post("transfer-error", title: "DroidMount: transfer failed",
-                                                message: err)
-                           self?.alert(err)
-                       } else {
+                           Notifier.shared.post("transfer-error", title: title, message: text)
+                           self?.alert(text)
+                       case .success:
                            let noun = dir == .phoneToMac ? "Mac" : "phone"
                            let msg = "Copied \(items.count) item\(plural) to \(noun)."
                            win.done(message: msg)
@@ -478,6 +516,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    private func showAutomationDenied() {
+        let a = NSAlert()
+        a.messageText = "DroidMount"
+        a.informativeText = BulkTransfer.automationDeniedMessage
+        a.addButton(withTitle: "Open Automation Settings")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: BulkTransfer.automationSettingsURL) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func alert(_ msg: String) {

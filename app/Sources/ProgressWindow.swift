@@ -114,8 +114,10 @@ final class ProgressWindow: NSWindowController {
         if doneShown {
             close()
         } else {
+            // Keep the window until the copy has really stopped (finish() closes it).
+            button.isEnabled = false
+            button.title = "Cancelling\u{2026}"
             onCancel?()
-            close()
         }
     }
 }

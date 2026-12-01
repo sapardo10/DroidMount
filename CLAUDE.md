@@ -123,7 +123,7 @@ shows real `/sdcard` space → unmount cleanly (`mount | grep DroidMount` empty)
 
 ## Setup the user must do once
 
-1. `brew install macos-fuse-t/homebrew-cask/fuse-t` (needs admin password).
+1. `brew install macos-fuse-t/homebrew-cask/fuse-t` (needs admin password), or open Setup Guide → Get FUSE-T in the app.
 2. Phone: enable USB Debugging, plug in USB, accept the RSA prompt. Verify `adb devices`.
 3. First bulk transfer prompts "DroidMount wants to control Finder" — approve (that's how
    it reads the Finder selection).

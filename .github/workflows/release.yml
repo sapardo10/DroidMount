@@ -92,7 +92,6 @@ jobs:
 
       - name: Sign app (Developer ID, hardened runtime)
         if: steps.signing.outputs.signed == 'true'
-        env:
         run: |
           APP=build/DroidMount.app
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"

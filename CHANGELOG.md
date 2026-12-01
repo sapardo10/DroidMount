@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0
+- New: first-run Setup Guide checks FUSE-T, adb and the phone, with one fix button per problem.
+- New: Settings, Help, Show Log, Check for Updates and About in the menu.
+- New: menu-bar icon shows five states; plain wording, phone model names, several phones at once.
+- New: automatic recovery when a mount fails or the cable is reconnected; clear error messages.
+- New: honest copy results (cancelled, phone unplugged, Finder permission denied); safe quit during a copy.
+- New: DMG release, optional signing and notarization, bundled adb fallback (Apache 2.0 NOTICE included).
+- Fix: a file can be read back right after it was written.
+- Fix: copying with Finder or `cp` no longer fails with "could not copy extended attributes".
+- Docs: end-user README, troubleshooting guide, developer notes in docs/DEVELOPING.md.
+
 ## 1.1.1
 - Fix: Finder copies to the phone no longer abort with -43 (macOS `._` sidecar files are swallowed; real `._` files on the phone stay visible and deletable).
 - Fix: chmod/chown/chflags/set*time are accepted as no-ops, so Finder copies do not fail on SETATTR.

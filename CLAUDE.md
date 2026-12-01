@@ -60,7 +60,7 @@ Toolchain: Go 1.26 (only for the Plan-B fallback), Xcode CLT (swiftc), `brew ins
 
 5. **Bulk transfer bypasses the mount entirely** — Finder drag-drop through FUSE is ~60×
    slower for many files (per-file process spawn + stat storm + double-copy). The
-   "Send Finder Selection (fast)" menu item runs `adb pull -a` / `adb push` directly. It
+   "Copy Selected Files…" menu item runs `adb pull -a` / `adb push` directly. It
    auto-detects direction by whether the Finder selection is under the mountpoint.
 
 ## Modifying the vendored daemon
@@ -87,17 +87,28 @@ and setxattr/removexattr succeed as no-ops (Android has no owners/modes/xattrs).
 
 - `main.swift` — `AppDelegate`, `NSStatusItem`, dynamic menu, bulk-transfer handlers/pickers.
 - `MountController.swift` — resolves adb + bundled adbfs, mount/unmount lifecycle, `isMounted()`.
-- `DeviceMonitor.swift` — polls `adb devices -l` every 3s.
+- `DeviceMonitor.swift` — polls `adb devices -l` every 2s.
 - `BulkTransfer.swift` — Finder selection via osascript, direction classify, adb pull/push engine.
 - `ProgressWindow.swift` — transfer progress + cancel.
+- `MenuText.swift` — menu and notification wording, icon states (pure logic).
+- `MountError.swift` — mount failure causes and the retry policy (pure logic).
+- `SetupCheck.swift` — FUSE-T and adb checks (system adb first, then bundled adb), phone states.
+- `SetupWindow.swift` — "Welcome to DroidMount" window, re-checks every 2s.
+- `SettingsWindow.swift` — `Prefs` (UserDefaults) and the Settings window.
+- `AboutWindow.swift` — About window; shows the adb license when `NOTICE-adb.txt` is bundled.
+- `UpdateChecker.swift` — latest-release check against the GitHub API (pure parsing, no auto-install).
+- `Notifier.swift` — user notifications.
+
+adb is bundled into `Contents/Resources/adb` only by release CI (`DM_ADB_DIR`); local
+builds copy an adb found on this Mac. A system adb is preferred at run time.
 
 Cross-file SourceKit "cannot find X in scope" warnings are **artifacts** — swiftc compiles
 all sources together and they resolve. Trust the build, not per-file diagnostics.
 
 ## Verification (how this project is tested)
 
-No unit tests yet — everything is verified against a running emulator/device with `adb`
-as ground truth. When changing the daemon, always: mount → create/modify/rename/delete a
+Pure logic is checked by `dmtest --selftest` (no device; see `docs/DEVELOPING.md`). Behaviour
+is otherwise verified against a running emulator/device with `adb` as ground truth. When changing the daemon, always: mount → create/modify/rename/delete a
 file through the mount → confirm each with `adb shell ls`/`cat` → check `df -h <mount>`
 shows real `/sdcard` space → unmount cleanly (`mount | grep DroidMount` empty). A
 `ANDROID_SERIAL=emulator-<n> tests/smoke.sh` runs these steps on an emulator and cleans up after itself (not in `tool/ci.sh`; it needs a running emulator).
@@ -106,13 +117,13 @@ shows real `/sdcard` space → unmount cleanly (`mount | grep DroidMount` empty)
 
 - **USB only.** Wireless ADB (`adb tcpip` + connect) is a small future add.
 - Mounts device root; writable area is `/sdcard` (Android restricts the rest).
-- Unsigned / not notarized — first launch may need right-click → Open. Distribution needs signing.
-- Bulk transfer is per-item sequential; batching sources per `adb` call would speed many-small-files.
-- `statfs` shells `df` per call (no cache) — fine, minor.
+- Signed + notarized only when the six signing secrets exist in release CI; otherwise ad-hoc (first launch needs right-click → Open). See `docs/DEVELOPING.md` and `docs/TROUBLESHOOTING.md`.
+- Bulk transfer runs batches (up to 16 items per `adb` call, up to 4 in parallel).
+- `statfs` result is cached for 5 s.
 
 ## Setup the user must do once
 
-1. `brew install macos-fuse-t/homebrew-cask/fuse-t` (needs admin password).
+1. `brew install macos-fuse-t/homebrew-cask/fuse-t` (needs admin password), or open Setup Guide → Get FUSE-T in the app.
 2. Phone: enable USB Debugging, plug in USB, accept the RSA prompt. Verify `adb devices`.
 3. First bulk transfer prompts "DroidMount wants to control Finder" — approve (that's how
    it reads the Finder selection).

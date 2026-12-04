@@ -44,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         PrefsMigration.run()                    // before any setting is read
         NSApp.setActivationPolicy(.accessory)   // menu-bar agent, no Dock icon
+        AppUpdater.start()                      // Sparkle builds only; no-op otherwise
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateIcon(.noPhone)
@@ -390,6 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func checkForUpdates() {
+        if AppUpdater.checkForUpdates() { return }   // Sparkle: download, install, relaunch
         UpdateChecker.check(current: AboutInfo.version) { [weak self] result in
             guard let self else { return }
             NSApp.activate(ignoringOtherApps: true)

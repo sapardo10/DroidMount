@@ -108,6 +108,7 @@ app/                        # menu-bar app sources, Info.plist, build_app.sh, ic
   Sources/AboutWindow.swift     # About window
   Sources/UpdateChecker.swift   # latest-release check (GitHub API)
   Sources/PrefsMigration.swift  # one-time settings copy from the old bundle id
+  Sources/AppUpdater.swift      # Sparkle 2 auto-update (only in Sparkle builds)
   Sources/MenuText.swift        # menu and notification text, icon states
   Sources/MountError.swift      # mount failures and retry policy
   Sources/BulkTransfer.swift    # Finder selection, direction, adb pull / push engine
@@ -121,6 +122,9 @@ tool/ci.sh                  # local CI
 tool/make_dmg.sh            # builds the drag-to-Applications DMG
 tool/sign_app.sh            # Developer ID signing, inside-out (release CI)
 tool/notarize.sh            # notarytool submit + status check (release CI)
+tool/fetch_sparkle.sh       # pinned, checksum-checked Sparkle 2 download
+tool/make_appcast.sh        # writes the Sparkle appcast for a release
+app/sparkle-public-ed-key.txt  # Sparkle public EdDSA key (placeholder = no Sparkle)
 tool/*.entitlements         # adbfs and app entitlements
 tool/make_icon.swift        # builds the app icon
 vendor/_adbfs-go-fallback/  # Plan B: Go adbfs (macFUSE only)
@@ -196,6 +200,23 @@ B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp
   status is Accepted, and prints the notary log. The workflow staples and checks the
   app and the DMG with `stapler validate` and `spctl`.
   Check the script locally with an ad-hoc identity: `tool/sign_app.sh <copy-of-app> -`.
+- **Auto-update (Sparkle 2, MIT):** on only in signed builds that also have the secret
+  `SPARKLE_ED_PRIVATE_KEY` (the Sparkle EdDSA private key, exported with
+  `generate_keys -x`) and a real public key in `app/sparkle-public-ed-key.txt` (the
+  placeholder `SPARKLE_PUBLIC_ED_KEY_NOT_SET` means off). Then:
+  - `app/build_app.sh` fetches Sparkle with `tool/fetch_sparkle.sh` (pinned version and
+    SHA-256, official GitHub release, cached in `build/cache/`), embeds
+    `Contents/Frameworks/Sparkle.framework` without its XPC services (the app is not
+    sandboxed), and sets `SUFeedURL`, `SUPublicEDKey` and `SUEnableAutomaticChecks`.
+    `DM_SPARKLE=0|1|auto` controls this (default `auto`: on when the key is set).
+  - The workflow signs the release zip with `sign_update` and `tool/make_appcast.sh`
+    writes `appcast.xml`, uploaded as a release asset.
+  - Feed: `https://github.com/sapardo10/DroidMount/releases/latest/download/appcast.xml`.
+    It always names the newest release and needs no GitHub Pages. If the newest release
+    has no `appcast.xml` (for example an unsigned release), checks fail until a signed
+    release exists.
+  - "Check for Updates…" uses Sparkle when it is present, else opens the release page
+    (`UpdateChecker`). The Sparkle code is in `AppUpdater.swift` behind `#if DM_SPARKLE`.
 
 ## Plan B
 

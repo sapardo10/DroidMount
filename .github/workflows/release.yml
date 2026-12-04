@@ -36,14 +36,24 @@ jobs:
           NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
         run: |
+          # Sparkle auto-update ships only in signed builds that can also sign the appcast.
+          if [ -n "$SPARKLE_ED_PRIVATE_KEY" ]; then SPARKLE_KEY=1; else SPARKLE_KEY=0; fi
           MISSING=""
           for n in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_TEAM_ID NOTARY_KEY_P8_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
             [ -n "${!n}" ] || MISSING="$MISSING $n"
           done
           if [ -z "$MISSING" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
+            if [ "$SPARKLE_KEY" = 1 ]; then
+              echo "sparkle=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "sparkle=false" >> "$GITHUB_OUTPUT"
+              echo "SPARKLE_ED_PRIVATE_KEY missing: no Sparkle auto-update in this build."
+            fi
           else
+            echo "sparkle=false" >> "$GITHUB_OUTPUT"
             echo "signed=false" >> "$GITHUB_OUTPUT"
             if [ "$MISSING" != " MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_TEAM_ID NOTARY_KEY_P8_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID" ]; then
               echo "::warning::Some signing secrets are set but these are missing:$MISSING. Publishing an unsigned build."
@@ -65,8 +75,12 @@ jobs:
       # DM-11: bundle Google platform-tools adb. Official URL only, pinned version
       # and SHA-256. PINNED_SHA256 must be set by the owner (Google publishes no
       # checksum; compute it once from the official zip). Empty/mismatch fails.
+      # This is the final app build. Sparkle (auto-update) is embedded only when
+      # sparkle=true AND app/sparkle-public-ed-key.txt holds a real public key
+      # (DM_SPARKLE=auto in app/build_app.sh); otherwise DM_SPARKLE=0.
       - name: Bundle adb (platform-tools, pinned)
         env:
+          DM_SPARKLE: ${{ steps.signing.outputs.sparkle == 'true' && 'auto' || '0' }}
           PT_VERSION: "37.0.3"
           PINNED_SHA256: "df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6"   # SHA-256 of platform-tools_r37.0.3-darwin.zip, computed 2026-12-01 from the official URL
         run: |
@@ -132,6 +146,23 @@ jobs:
           tool/make_dmg.sh build/DroidMount.app "DroidMount-v$V.dmg"
           ditto -c -k --sequesterRsrc --keepParent build/DroidMount.app "DroidMount-v$V.zip"
 
+      # Signs the release zip with the Sparkle EdDSA private key and writes appcast.xml.
+      # The app reads https://github.com/sapardo10/DroidMount/releases/latest/download/appcast.xml
+      - name: Sparkle appcast
+        if: steps.signing.outputs.sparkle == 'true'
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          if [ ! -d build/DroidMount.app/Contents/Frameworks/Sparkle.framework ]; then
+            echo "::warning::SPARKLE_ED_PRIVATE_KEY is set but app/sparkle-public-ed-key.txt has no public key: no Sparkle, no appcast."
+            exit 0
+          fi
+          SPDIR="$(tool/fetch_sparkle.sh)"
+          SIG="$(printf '%s\n' "$SPARKLE_ED_PRIVATE_KEY" | "$SPDIR/bin/sign_update" --ed-key-file - "DroidMount-v$V.zip")"
+          tool/make_appcast.sh "$V" "$SIG" appcast.xml
+          cat appcast.xml
+
       - name: Sign, notarize and staple DMG
         if: steps.signing.outputs.signed == 'true'
         env:
@@ -155,6 +186,7 @@ jobs:
         env:
           SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
+          [ -f appcast.xml ] && AUTOUPDATE=true || AUTOUPDATE=false
           {
             echo "## Install"
             echo
@@ -168,6 +200,10 @@ jobs:
               echo
               echo "This build is signed with a Developer ID and notarized by Apple. Open it normally."
               echo "DroidMount may ask to control Finder the first time you send files: click OK."
+              if [ "$AUTOUPDATE" = "true" ]; then
+                echo
+                echo "DroidMount checks for updates once a day and can install them for you (menu: **Check for Updates…**)."
+              fi
             else
               echo "## First launch (unsigned build)"
               echo
@@ -182,6 +218,8 @@ jobs:
             fi
           } > release-notes.md
 
+      # appcast.xml exists only when the Sparkle appcast step ran; a missing file is
+      # skipped (fail_on_unmatched_files defaults to false).
       - name: Create/update GitHub release
         uses: softprops/action-gh-release@v2
         with:
@@ -191,3 +229,4 @@ jobs:
           files: |
             DroidMount-v${{ steps.version.outputs.version }}.dmg
             DroidMount-v${{ steps.version.outputs.version }}.zip
+            appcast.xml

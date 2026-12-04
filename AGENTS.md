@@ -171,6 +171,8 @@ FUSE op registration is in `main()`.
   device-side pre-sizing, cumulative progress driven by adb's per-file stderr lines.
 - `ProgressWindow.swift` — cumulative progress + transient "Done" state + cancel.
 - `Notifier.swift` — UNUserNotificationCenter wrapper (request + post).
+- `AppUpdater.swift` — Sparkle 2 updater behind `#if DM_SPARKLE`; `build_app.sh`
+  compiles it in only when `app/sparkle-public-ed-key.txt` holds a real public key.
 - `PrefsMigration.swift` — one-time copy of UserDefaults from the old bundle id
   `com.local.droidmount` to `com.iziapps.droidmount`; runs first in
   `applicationDidFinishLaunching`. Add every new settings key to its `keys` list.

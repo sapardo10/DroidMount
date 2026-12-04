@@ -96,7 +96,8 @@ and setxattr/removexattr succeed as no-ops (Android has no owners/modes/xattrs).
 - `SetupWindow.swift` — "Welcome to DroidMount" window, re-checks every 2s.
 - `SettingsWindow.swift` — `Prefs` (UserDefaults) and the Settings window.
 - `AboutWindow.swift` — About window; shows the adb license when `NOTICE-adb.txt` is bundled.
-- `UpdateChecker.swift` — latest-release check against the GitHub API (pure parsing, no auto-install).
+- `UpdateChecker.swift` — latest-release check against the GitHub API (pure parsing, no auto-install). Fallback when the build has no Sparkle.
+- `AppUpdater.swift` — Sparkle 2 auto-update behind `#if DM_SPARKLE` (on only when `app/sparkle-public-ed-key.txt` has a real key; see `docs/DEVELOPING.md`).
 - `Notifier.swift` — user notifications.
 - `PrefsMigration.swift` — one-time copy of settings from the old bundle id `com.local.droidmount` (pure logic).
 

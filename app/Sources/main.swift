@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        PrefsMigration.run()                    // before any setting is read
         NSApp.setActivationPolicy(.accessory)   // menu-bar agent, no Dock icon
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

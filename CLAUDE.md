@@ -98,6 +98,7 @@ and setxattr/removexattr succeed as no-ops (Android has no owners/modes/xattrs).
 - `AboutWindow.swift` — About window; shows the adb license when `NOTICE-adb.txt` is bundled.
 - `UpdateChecker.swift` — latest-release check against the GitHub API (pure parsing, no auto-install).
 - `Notifier.swift` — user notifications.
+- `PrefsMigration.swift` — one-time copy of settings from the old bundle id `com.local.droidmount` (pure logic).
 
 adb is bundled into `Contents/Resources/adb` only by release CI (`DM_ADB_DIR`); local
 builds copy an adb found on this Mac. A system adb is preferred at run time.

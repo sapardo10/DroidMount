@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+- Change: the bundle id is now `com.iziapps.droidmount` (was `com.local.droidmount`). On first launch DroidMount copies your old settings (auto-mount, Show in Finder, blocked phones, last phone, setup done) to the new id.
+- Note for people who update from 1.2.0 or earlier: macOS treats the new id as a new app. Turn on "Launch at login" again in Settings. macOS asks again for permission to show notifications and to control Finder (Copy Selected Files…). If the old login item stays in System Settings > General > Login Items, remove it there.
+
 ## 1.2.0
 - New: first-run Setup Guide checks FUSE-T, adb and the phone, with one fix button per problem.
 - New: Settings, Help, Show Log, Check for Updates and About in the menu.

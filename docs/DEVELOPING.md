@@ -48,7 +48,7 @@ There is no test framework. Checks are in three places:
   T=$(mktemp -d)
   cp app/Sources/BulkTransfer.swift app/Sources/MountController.swift app/Sources/SetupCheck.swift \
      app/Sources/MenuText.swift app/Sources/DeviceMonitor.swift app/Sources/MountError.swift \
-     app/Sources/UpdateChecker.swift $T/
+     app/Sources/UpdateChecker.swift app/Sources/PrefsMigration.swift $T/
   cp tests/dmtest.swift $T/main.swift
   swiftc -O -framework AppKit -o $T/dmtest $T/*.swift
   $T/dmtest --selftest
@@ -107,6 +107,7 @@ app/                        # menu-bar app sources, Info.plist, build_app.sh, ic
   Sources/SettingsWindow.swift  # Settings window and launch-at-login
   Sources/AboutWindow.swift     # About window
   Sources/UpdateChecker.swift   # latest-release check (GitHub API)
+  Sources/PrefsMigration.swift  # one-time settings copy from the old bundle id
   Sources/MenuText.swift        # menu and notification text, icon states
   Sources/MountError.swift      # mount failures and retry policy
   Sources/BulkTransfer.swift    # Finder selection, direction, adb pull / push engine

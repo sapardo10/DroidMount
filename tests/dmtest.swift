@@ -93,6 +93,13 @@ if args.count == 2 && args[1] == "--selftest" {
     check(UpdateChecker.evaluate(json: Data("{\"tag_name\":\"v9.0.0\",\"html_url\":\"https://x.test/r\"}".utf8), current: "1.1.1") == .newer(version: "9.0.0", page: URL(string: "https://x.test/r")!), "release json newer")
     check(UpdateChecker.evaluate(json: Data("{\"tag_name\":\"v1.1.1\"}".utf8), current: "1.1.1") == .upToDate, "release json same")
     check(UpdateChecker.evaluate(json: Data("{}".utf8), current: "1.1.1") == .failed && UpdateChecker.evaluate(json: Data("x".utf8), current: "1.1.1") == .failed, "release json bad")
+    // PrefsMigration: old values copy over; values already in the new domain win; unknown keys stay out.
+    let mig = PrefsMigration.valuesToCopy(
+        old: ["autoMount": false, "setupCompleted": true, "lastMountedSerial": "A1", "other": 1],
+        new: ["lastMountedSerial": "B2"])
+    check(mig["autoMount"] as? Bool == false && mig["setupCompleted"] as? Bool == true, "migration copies old values")
+    check(mig["lastMountedSerial"] == nil && mig["other"] == nil && mig.count == 2, "migration keeps new values, skips unknown keys")
+    check(PrefsMigration.valuesToCopy(old: [:], new: [:]).isEmpty, "migration with no old settings")
     print(bad == 0 ? "selftest OK" : "selftest FAILED")
     exit(bad == 0 ? 0 : 1)
 }

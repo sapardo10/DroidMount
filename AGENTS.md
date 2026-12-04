@@ -171,6 +171,9 @@ FUSE op registration is in `main()`.
   device-side pre-sizing, cumulative progress driven by adb's per-file stderr lines.
 - `ProgressWindow.swift` — cumulative progress + transient "Done" state + cancel.
 - `Notifier.swift` — UNUserNotificationCenter wrapper (request + post).
+- `PrefsMigration.swift` — one-time copy of UserDefaults from the old bundle id
+  `com.local.droidmount` to `com.iziapps.droidmount`; runs first in
+  `applicationDidFinishLaunching`. Add every new settings key to its `keys` list.
 
 Cross-file SourceKit "cannot find X in scope" warnings are **artifacts** — swiftc compiles
 all sources together and they resolve. Trust the build, not per-file diagnostics.

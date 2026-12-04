@@ -124,6 +124,8 @@ tool/sign_app.sh            # Developer ID signing, inside-out (release CI)
 tool/notarize.sh            # notarytool submit + status check (release CI)
 tool/fetch_sparkle.sh       # pinned, checksum-checked Sparkle 2 download
 tool/make_appcast.sh        # writes the Sparkle appcast for a release
+tool/update_cask.sh         # writes the Homebrew cask for a release
+packaging/homebrew/         # Homebrew cask template (for sapardo10/homebrew-tap)
 app/sparkle-public-ed-key.txt  # Sparkle public EdDSA key (placeholder = no Sparkle)
 tool/*.entitlements         # adbfs and app entitlements
 tool/make_icon.swift        # builds the app icon
@@ -217,6 +219,13 @@ B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp
     release exists.
   - "Check for Updates…" uses Sparkle when it is present, else opens the release page
     (`UpdateChecker`). The Sparkle code is in `AppUpdater.swift` behind `#if DM_SPARKLE`.
+- **Homebrew:** `packaging/homebrew/droidmount.rb` is the cask for the tap
+  `sapardo10/homebrew-tap` (`brew install --cask sapardo10/tap/droidmount`). It depends
+  on the official `fuse-t` cask. In signed builds the workflow runs
+  `tool/update_cask.sh` (version and zip sha256; drops `auto_updates` when the release
+  has no Sparkle) and uploads the result as the workflow artifact `homebrew-cask`.
+  Copy that file to `Casks/droidmount.rb` in the tap. The workflow never pushes to the
+  tap. Changes under `packaging/homebrew/` do not trigger a release.
 
 ## Plan B
 

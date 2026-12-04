@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths-ignore:
       - "**.md"
+      - "packaging/homebrew/**"
   workflow_dispatch:
 
 permissions:
@@ -175,6 +176,26 @@ jobs:
           xcrun stapler staple "DroidMount-v$V.dmg"
           xcrun stapler validate "DroidMount-v$V.dmg"
           spctl --assess --type open --context context:primary-signature -vv "DroidMount-v$V.dmg"
+
+      # Homebrew cask with this release's version and zip sha256, as a workflow
+      # artifact only (no push to the tap). Copy it to sapardo10/homebrew-tap by hand.
+      - name: Homebrew cask (artifact)
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          mkdir -p cask-out
+          if [ -f appcast.xml ]; then
+            tool/update_cask.sh "$V" "DroidMount-v$V.zip" cask-out/droidmount.rb
+          else
+            tool/update_cask.sh "$V" "DroidMount-v$V.zip" cask-out/droidmount.rb --no-auto-updates
+          fi
+
+      - name: Upload Homebrew cask
+        if: steps.signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-cask
+          path: cask-out/droidmount.rb
 
       - name: Remove signing material
         if: always()

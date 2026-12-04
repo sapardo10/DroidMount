@@ -3,7 +3,8 @@
 A free MacDroid alternative: mounts an Android phone's **`/sdcard`** user storage as a
 macOS Finder drive with full **read / write / delete / rename** over ADB, auto-mounts on
 connect, auto-unmounts on disconnect, plus a fast batched direct-adb bulk transfer mode.
-Personal tool — USB only, unsigned, no App Store.
+USB only, no App Store. Bundle id `com.iziapps.droidmount`. Release builds are Developer ID
+signed and notarized when the signing secrets exist, else ad-hoc (see `docs/DEVELOPING.md`).
 
 ## Stack (and why)
 
@@ -201,7 +202,10 @@ shows real `/sdcard` space → unmount cleanly (`mount | grep DroidMount` empty)
 
 - **USB only.** Wireless ADB (`adb tcpip` + connect) is a small future add.
 - The volume is `/sdcard` (user storage); the rest of the device fs is not exposed.
-- Unsigned / not notarized — first launch may need right-click → Open. Distribution needs signing.
+- Signed + notarized only when the six signing secrets exist in release CI; otherwise
+  ad-hoc (first launch needs System Settings → Privacy & Security → Open Anyway).
+  Sparkle auto-update and the Homebrew cask artifact need a signed build; see
+  `docs/DEVELOPING.md` ("Release flow").
 - Launch-at-login uses `SMAppService` (macOS 13+); untested for ad-hoc-signed bundles run
   from outside /Applications — register() may need a stable location/identity.
 - Notifications require the user to approve the first-launch permission prompt.

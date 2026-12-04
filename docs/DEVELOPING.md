@@ -183,7 +183,10 @@ B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp
   at run time.
 - **Signing:** when all six secrets exist, the workflow signs with Developer ID and
   notarizes the app and the DMG. When one is missing, the build is ad-hoc signed, the
-  release notes say so, and a partial set gives a workflow warning. The secrets:
+  release notes say so, and a partial set gives a workflow warning. Put every release
+  secret (these six and `SPARKLE_ED_PRIVATE_KEY`) in the GitHub Environment `release`,
+  not at repo level: `gh secret set <NAME> --env release`. That environment runs only for
+  `v*` tags and waits for the owner's approval on each run. The secrets:
 
   | Secret | Holds |
   |---|---|

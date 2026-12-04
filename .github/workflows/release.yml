@@ -25,6 +25,33 @@ jobs:
         id: version
         run: echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
 
+      # Signed + notarized only when all six signing secrets exist. Otherwise the
+      # ad-hoc build is published and the release notes say "unsigned".
+      - name: Signing enabled?
+        id: signing
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          MISSING=""
+          for n in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_TEAM_ID NOTARY_KEY_P8_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            [ -n "${!n}" ] || MISSING="$MISSING $n"
+          done
+          if [ -z "$MISSING" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            if [ "$MISSING" != " MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_TEAM_ID NOTARY_KEY_P8_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID" ]; then
+              echo "::warning::Some signing secrets are set but these are missing:$MISSING. Publishing an unsigned build."
+            else
+              echo "Signing secrets missing: keeping the ad-hoc signed build."
+            fi
+          fi
+
       - name: Install build dependencies
         run: |
           brew install pkg-config
@@ -52,29 +79,12 @@ jobs:
           test -x build/DroidMount.app/Contents/Resources/adb
           test -f build/DroidMount.app/Contents/Resources/NOTICE-adb.txt
 
-      - name: Signing enabled?
-        id: signing
-        env:
-          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
-          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
-        run: |
-          if [ -n "$MACOS_CERT_P12_BASE64" ] && [ -n "$MACOS_CERT_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ] \
-             && [ -n "$NOTARY_KEY_P8_BASE64" ] && [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER_ID" ]; then
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "Signing secrets missing: keeping the ad-hoc signed build."
-          fi
-
       - name: Import Developer ID certificate
         if: steps.signing.outputs.signed == 'true'
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           KC="$RUNNER_TEMP/droidmount.keychain-db"
           KCPASS="$(uuidgen)"
@@ -89,26 +99,18 @@ jobs:
           security list-keychains -d user -s "$KC" $EXISTING
           rm -f "$RUNNER_TEMP/cert.p12"
           echo "KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          # The Developer ID Application identity of APPLE_TEAM_ID, by SHA-1 hash.
+          IDENTITY="$(security find-identity -v -p codesigning "$KC" \
+            | awk -v t="($APPLE_TEAM_ID)" 'index($0, "\"Developer ID Application:") && index($0, t) {print $2; exit}')"
+          [ -n "$IDENTITY" ] || { echo "No Developer ID Application identity for team APPLE_TEAM_ID in the certificate"; exit 1; }
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
+      # Inside-out, hardened runtime, secure timestamp (see tool/sign_app.sh):
+      # Sparkle parts (if embedded), adbfs (+ disable-library-validation for the
+      # FUSE-T dylib), bundled adb, then the app (+ apple-events for Finder).
       - name: Sign app (Developer ID, hardened runtime)
         if: steps.signing.outputs.signed == 'true'
-        run: |
-          APP=build/DroidMount.app
-          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
-          [ -n "$IDENTITY" ] || { echo "No Developer ID Application identity in the certificate"; exit 1; }
-          ENT=tool/DroidMount.entitlements
-          # Inside-out: the daemon first, then the bundle. Both carry the entitlement
-          # (adbfs loads the FUSE-T dylib, signed by another team).
-          codesign --force --timestamp --options runtime --entitlements "$ENT" \
-            --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP/Contents/Resources/adbfs"
-          # Bundled adb (Google binary, re-signed with our identity, no entitlements needed).
-          if [ -f "$APP/Contents/Resources/adb" ]; then
-            codesign --force --timestamp --options runtime \
-              --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP/Contents/Resources/adb"
-          fi
-          codesign --force --timestamp --options runtime --entitlements "$ENT" \
-            --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP"
-          codesign --verify --deep --strict --verbose=2 "$APP"
+        run: tool/sign_app.sh build/DroidMount.app "$SIGN_IDENTITY" "$KEYCHAIN"
 
       - name: Notarize and staple app
         if: steps.signing.outputs.signed == 'true'
@@ -119,10 +121,10 @@ jobs:
         run: |
           echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
           ditto -c -k --keepParent build/DroidMount.app "$RUNNER_TEMP/notarize.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
-            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+          NOTARY_KEY="$RUNNER_TEMP/notary.p8" tool/notarize.sh "$RUNNER_TEMP/notarize.zip"
           xcrun stapler staple build/DroidMount.app
           xcrun stapler validate build/DroidMount.app
+          spctl --assess --type execute -vv build/DroidMount.app
 
       - name: Build DMG and zip
         run: |
@@ -130,22 +132,23 @@ jobs:
           tool/make_dmg.sh build/DroidMount.app "DroidMount-v$V.dmg"
           ditto -c -k --sequesterRsrc --keepParent build/DroidMount.app "DroidMount-v$V.zip"
 
-      - name: Notarize and staple DMG
+      - name: Sign, notarize and staple DMG
         if: steps.signing.outputs.signed == 'true'
         env:
-          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
           V="${{ steps.version.outputs.version }}"
-          xcrun notarytool submit "DroidMount-v$V.dmg" \
-            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+          codesign --force --timestamp --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN" "DroidMount-v$V.dmg"
+          NOTARY_KEY="$RUNNER_TEMP/notary.p8" tool/notarize.sh "DroidMount-v$V.dmg"
           xcrun stapler staple "DroidMount-v$V.dmg"
+          xcrun stapler validate "DroidMount-v$V.dmg"
+          spctl --assess --type open --context context:primary-signature -vv "DroidMount-v$V.dmg"
 
       - name: Remove signing material
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notarize.zip"
           [ -z "${KEYCHAIN:-}" ] || security delete-keychain "$KEYCHAIN" || true
 
       - name: Write release notes

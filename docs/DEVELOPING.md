@@ -119,6 +119,9 @@ tests/dmtest.swift          # headless harness (selftest and transfer engine)
 tests/smoke.sh              # emulator mount smoke test
 tool/ci.sh                  # local CI
 tool/make_dmg.sh            # builds the drag-to-Applications DMG
+tool/sign_app.sh            # Developer ID signing, inside-out (release CI)
+tool/notarize.sh            # notarytool submit + status check (release CI)
+tool/*.entitlements         # adbfs and app entitlements
 tool/make_icon.swift        # builds the app icon
 vendor/_adbfs-go-fallback/  # Plan B: Go adbfs (macFUSE only)
 docs/                       # user troubleshooting and this page
@@ -173,9 +176,26 @@ B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp
   bundle an unverified `adb`. Local builds never download. A system `adb` is preferred
   at run time.
 - **Signing:** when all six secrets exist, the workflow signs with Developer ID and
-  notarizes the app and the DMG: `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`,
-  `APPLE_TEAM_ID`, `NOTARY_KEY_P8_BASE64`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID`. When
-  they are missing, the build is ad-hoc signed and the release notes say so.
+  notarizes the app and the DMG. When one is missing, the build is ad-hoc signed, the
+  release notes say so, and a partial set gives a workflow warning. The secrets:
+
+  | Secret | Holds |
+  |---|---|
+  | `MACOS_CERT_P12_BASE64` | "Developer ID Application" certificate and private key, exported as .p12, base64 |
+  | `MACOS_CERT_PASSWORD` | the export password of that .p12 |
+  | `APPLE_TEAM_ID` | the 10-character Apple team id; picks the identity from the .p12 |
+  | `NOTARY_KEY_P8_BASE64` | App Store Connect API key (.p8, role Developer or higher), base64 |
+  | `NOTARY_KEY_ID` | the key id of that API key |
+  | `NOTARY_ISSUER_ID` | the issuer id (UUID) of the App Store Connect team |
+
+  `tool/sign_app.sh` signs inside-out with hardened runtime and a secure timestamp:
+  Sparkle parts (when embedded), `adbfs` with `tool/adbfs.entitlements`
+  (`disable-library-validation`, because it loads the FUSE-T dylib from another team),
+  bundled `adb`, then the app with `tool/DroidMount.entitlements` (`apple-events`, for
+  the Finder selection). `tool/notarize.sh` submits with `notarytool`, fails unless the
+  status is Accepted, and prints the notary log. The workflow staples and checks the
+  app and the DMG with `stapler validate` and `spctl`.
+  Check the script locally with an ad-hoc identity: `tool/sign_app.sh <copy-of-app> -`.
 
 ## Plan B
 

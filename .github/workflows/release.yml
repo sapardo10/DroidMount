@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Read version
         id: version
@@ -192,7 +192,7 @@ jobs:
 
       - name: Upload Homebrew cask
         if: steps.signing.outputs.signed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: homebrew-cask
           path: cask-out/droidmount.rb
@@ -242,7 +242,7 @@ jobs:
       # appcast.xml exists only when the Sparkle appcast step ran; a missing file is
       # skipped (fail_on_unmatched_files defaults to false).
       - name: Create/update GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: DroidMount v${{ steps.version.outputs.version }}

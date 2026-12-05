@@ -172,11 +172,12 @@ B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp
 
 ## Release flow
 
-- A push to `main` that changes files other than `.md` runs
-  `.github/workflows/release.yml` on a macOS runner. It runs `tool/ci.sh`, then builds
-  the app and the DMG, and publishes a GitHub Release named by the `VERSION` file.
-- A new numbered release needs a commit that bumps `VERSION` (the app version is set
-  from it). Add a `CHANGELOG.md` entry. Batch pushes, because each push publishes.
+- Pushing a tag `v<VERSION>` runs `.github/workflows/release.yml` on a macOS runner.
+  It runs `tool/ci.sh`, then builds the app and the DMG, and publishes a GitHub Release
+  for that tag. Pushes to `main` publish nothing.
+- To release: bump `VERSION` and add a `CHANGELOG.md` entry on `main`, then push the
+  tag `v<VERSION>`. The workflow fails if the tag and `VERSION` differ. The `release`
+  environment accepts only `v*` tags and needs the owner's approval for each run.
 - **adb:** release CI downloads Google platform-tools (`PT_VERSION` in the workflow) from
   the official URL and checks a pinned SHA-256 (`PINNED_SHA256`). The step refuses to
   bundle an unverified `adb`. Local builds never download. A system `adb` is preferred

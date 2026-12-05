@@ -19,7 +19,7 @@ Shared model: `~/.claude/team-kit/README.md` and `LEARNINGS.md`. This file holds
 
 ## Merge and release
 - Merge path today: direct commits on `main` (no PRs in history). Default: local squash-merge into `main` + push `main`, after Local CI PASS + Reviewer GO (+ QA GO on daemon/transfer changes) on one SHA.
-- CAUTION: every push to `main` that touches non-`.md` files runs `.github/workflows/release.yml` on a macOS runner and publishes/updates the GitHub Release named by the `VERSION` file. Batch pushes. A new numbered release = bump `VERSION` in a commit (the app bundle version is stamped from it). Releases need the owner's OK in chat; the push of a `VERSION` bump is the release.
+- Releases run only on a pushed `v*` tag that matches `VERSION` (`.github/workflows/release.yml`, protected `release` environment: v* tags only, owner approves each run in GitHub). Pushes to `main` publish nothing. A new release = bump `VERSION` + `CHANGELOG.md` on `main`, then push tag `v<VERSION>`.
 
 ## Devices
 - Android emulator/AVD named `droidmount_<role>`, or the owner's phone only with the owner in chat (ask first; read-only adb needs no ask). Pin with `ANDROID_SERIAL`. Unmount and kill the daemon after every run; check `mount | grep DroidMount` is empty.

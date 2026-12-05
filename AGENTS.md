@@ -3,7 +3,8 @@
 A free MacDroid alternative: mounts an Android phone's **`/sdcard`** user storage as a
 macOS Finder drive with full **read / write / delete / rename** over ADB, auto-mounts on
 connect, auto-unmounts on disconnect, plus a fast batched direct-adb bulk transfer mode.
-Personal tool — USB only, unsigned, no App Store.
+USB only, no App Store. Bundle id `com.iziapps.droidmount`. Release builds are Developer ID
+signed and notarized when the signing secrets exist, else ad-hoc (see `docs/DEVELOPING.md`).
 
 ## Stack (and why)
 
@@ -171,6 +172,11 @@ FUSE op registration is in `main()`.
   device-side pre-sizing, cumulative progress driven by adb's per-file stderr lines.
 - `ProgressWindow.swift` — cumulative progress + transient "Done" state + cancel.
 - `Notifier.swift` — UNUserNotificationCenter wrapper (request + post).
+- `AppUpdater.swift` — Sparkle 2 updater behind `#if DM_SPARKLE`; `build_app.sh`
+  compiles it in only when `app/sparkle-public-ed-key.txt` holds a real public key.
+- `PrefsMigration.swift` — one-time copy of UserDefaults from the old bundle id
+  `com.local.droidmount` to `com.iziapps.droidmount`; runs first in
+  `applicationDidFinishLaunching`. Add every new settings key to its `keys` list.
 
 Cross-file SourceKit "cannot find X in scope" warnings are **artifacts** — swiftc compiles
 all sources together and they resolve. Trust the build, not per-file diagnostics.
@@ -196,7 +202,10 @@ shows real `/sdcard` space → unmount cleanly (`mount | grep DroidMount` empty)
 
 - **USB only.** Wireless ADB (`adb tcpip` + connect) is a small future add.
 - The volume is `/sdcard` (user storage); the rest of the device fs is not exposed.
-- Unsigned / not notarized — first launch may need right-click → Open. Distribution needs signing.
+- Signed + notarized only when the six signing secrets exist in release CI; otherwise
+  ad-hoc (first launch needs System Settings → Privacy & Security → Open Anyway).
+  Sparkle auto-update and the Homebrew cask artifact need a signed build; see
+  `docs/DEVELOPING.md` ("Release flow").
 - Launch-at-login uses `SMAppService` (macOS 13+); untested for ad-hoc-signed bundles run
   from outside /Applications — register() may need a stable location/identity.
 - Notifications require the user to approve the first-launch permission prompt.

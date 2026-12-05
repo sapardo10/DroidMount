@@ -2,7 +2,8 @@
 
 A free MacDroid alternative: mounts an Android phone as a macOS Finder drive with full
 **read / write / delete / rename** over ADB, plus a fast direct-adb bulk transfer mode.
-Personal tool — USB only, unsigned, no App Store.
+USB only, no App Store. Bundle id `com.iziapps.droidmount`. Release builds are Developer ID
+signed and notarized when the signing secrets exist, else ad-hoc (see `docs/DEVELOPING.md`).
 
 ## Stack (and why)
 
@@ -96,8 +97,10 @@ and setxattr/removexattr succeed as no-ops (Android has no owners/modes/xattrs).
 - `SetupWindow.swift` — "Welcome to DroidMount" window, re-checks every 2s.
 - `SettingsWindow.swift` — `Prefs` (UserDefaults) and the Settings window.
 - `AboutWindow.swift` — About window; shows the adb license when `NOTICE-adb.txt` is bundled.
-- `UpdateChecker.swift` — latest-release check against the GitHub API (pure parsing, no auto-install).
+- `UpdateChecker.swift` — latest-release check against the GitHub API (pure parsing, no auto-install). Fallback when the build has no Sparkle.
+- `AppUpdater.swift` — Sparkle 2 auto-update behind `#if DM_SPARKLE` (on only when `app/sparkle-public-ed-key.txt` has a real key; see `docs/DEVELOPING.md`).
 - `Notifier.swift` — user notifications.
+- `PrefsMigration.swift` — one-time copy of settings from the old bundle id `com.local.droidmount` (pure logic).
 
 adb is bundled into `Contents/Resources/adb` only by release CI (`DM_ADB_DIR`); local
 builds copy an adb found on this Mac. A system adb is preferred at run time.
@@ -117,13 +120,14 @@ shows real `/sdcard` space → unmount cleanly (`mount | grep DroidMount` empty)
 
 - **USB only.** Wireless ADB (`adb tcpip` + connect) is a small future add.
 - Mounts device root; writable area is `/sdcard` (Android restricts the rest).
-- Signed + notarized only when the six signing secrets exist in release CI; otherwise ad-hoc (first launch needs right-click → Open). See `docs/DEVELOPING.md` and `docs/TROUBLESHOOTING.md`.
+- Signed + notarized only when the six signing secrets exist in release CI; otherwise ad-hoc (first launch needs System Settings → Privacy & Security → Open Anyway). See `docs/DEVELOPING.md` and `docs/TROUBLESHOOTING.md`.
 - Bulk transfer runs batches (up to 16 items per `adb` call, up to 4 in parallel).
 - `statfs` result is cached for 5 s.
 
 ## Setup the user must do once
 
-1. `brew install macos-fuse-t/homebrew-cask/fuse-t` (needs admin password), or open Setup Guide → Get FUSE-T in the app.
+1. `brew install --cask fuse-t` (official cask; needs admin password), or open Setup Guide → Get FUSE-T in the app.
+   After the first signed release, `brew install --cask sapardo10/tap/droidmount` installs both.
 2. Phone: enable USB Debugging, plug in USB, accept the RSA prompt. Verify `adb devices`.
 3. First bulk transfer prompts "DroidMount wants to control Finder" — approve (that's how
    it reads the Finder selection).

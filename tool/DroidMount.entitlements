@@ -2,8 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!-- adbfs loads the FUSE-T dylib, which another team signed. -->
-    <key>com.apple.security.cs.disable-library-validation</key>
+    <!-- The app (hardened runtime) runs /usr/bin/osascript to read the Finder selection
+         for "Copy Selected Files…". macOS asks "DroidMount wants to control Finder";
+         a hardened app needs this entitlement for that request to be allowed.
+         The app itself loads only system frameworks and (optional) Sparkle.framework,
+         which we sign, so it does not need disable-library-validation. adbfs has its
+         own entitlements file (tool/adbfs.entitlements). -->
+    <key>com.apple.security.automation.apple-events</key>
     <true/>
 </dict>
 </plist>

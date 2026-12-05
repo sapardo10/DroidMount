@@ -10,13 +10,26 @@ Mac. It is free. It works over a USB cable.
 
 Your Mac needs macOS 13 or later.
 
+### With Homebrew (available after the first signed release)
+
+```bash
+brew install --cask sapardo10/tap/droidmount
+```
+
+This installs DroidMount and FUSE-T. The FUSE-T installer asks for your Mac password.
+Then open DroidMount from Applications and continue with
+[Get your phone ready](#get-your-phone-ready).
+
+### Direct download
+
 1. **Download DroidMount.** Go to the
    [latest release](https://github.com/sapardo10/DroidMount/releases/latest). Download
    the file named `DroidMount-v<version>.dmg`, then open it.
 2. **Move DroidMount to Applications.** In the window that opens, drag **DroidMount**
    onto the **Applications** folder. Then open DroidMount from Applications. A phone
    icon appears in the menu bar, at the top of your screen.
-   If macOS blocks the app, see [Troubleshooting](docs/TROUBLESHOOTING.md#macos-blocks-droidmount).
+   Signed releases open normally. If the release notes say the build is unsigned and
+   macOS blocks it, see [Troubleshooting](docs/TROUBLESHOOTING.md#macos-blocks-droidmount).
 3. **Install FUSE-T.** FUSE-T lets DroidMount show the phone in Finder. Click the
    phone icon, then click **Setup Guide…**. Click **Get FUSE-T**, and install FUSE-T
    from its website. The installer can ask for your Mac password. The Setup Guide
@@ -77,7 +90,7 @@ Click the phone icon in the menu bar to open the menu.
 | **Setup Guide…** | Checks FUSE-T, the phone link and your phone, and shows what to do next. |
 | **Help** | Opens this guide in your web browser. |
 | **Show Log** | Shows the log file in Finder. Send it when you ask for support. |
-| **Check for Updates…** | Checks for a newer version. It opens the download page only when you click **Download**. |
+| **Check for Updates…** | Checks for a newer version. Signed releases with automatic updates can download and install it for you, and also check once a day. Other builds open the download page when you click **Download**. |
 | **About DroidMount** | Shows the version, the website and the license. |
 | **Quit DroidMount** | Disconnects the phone from Finder, then closes DroidMount. |
 
@@ -97,8 +110,10 @@ appear in the menu.
 - DroidMount works only over a USB cable. Wireless connection is not supported.
 - DroidMount shows only the phone's main storage. Android does not allow access to the
   rest of the phone.
-- Release builds can be unsigned. If macOS blocks the app, follow the steps in
-  [Troubleshooting](docs/TROUBLESHOOTING.md#macos-blocks-droidmount).
+- Until the first signed release, release builds are unsigned. If macOS blocks the
+  app, follow the steps in [Troubleshooting](docs/TROUBLESHOOTING.md#macos-blocks-droidmount).
+- Updating from version 1.2.0 or earlier: turn on **Open DroidMount when I log in** in Settings again.
+  macOS asks again for permission to show notifications and to control Finder.
 
 ## Help
 

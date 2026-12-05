@@ -48,7 +48,7 @@ There is no test framework. Checks are in three places:
   T=$(mktemp -d)
   cp app/Sources/BulkTransfer.swift app/Sources/MountController.swift app/Sources/SetupCheck.swift \
      app/Sources/MenuText.swift app/Sources/DeviceMonitor.swift app/Sources/MountError.swift \
-     app/Sources/UpdateChecker.swift $T/
+     app/Sources/UpdateChecker.swift app/Sources/PrefsMigration.swift $T/
   cp tests/dmtest.swift $T/main.swift
   swiftc -O -framework AppKit -o $T/dmtest $T/*.swift
   $T/dmtest --selftest
@@ -107,6 +107,8 @@ app/                        # menu-bar app sources, Info.plist, build_app.sh, ic
   Sources/SettingsWindow.swift  # Settings window and launch-at-login
   Sources/AboutWindow.swift     # About window
   Sources/UpdateChecker.swift   # latest-release check (GitHub API)
+  Sources/PrefsMigration.swift  # one-time settings copy from the old bundle id
+  Sources/AppUpdater.swift      # Sparkle 2 auto-update (only in Sparkle builds)
   Sources/MenuText.swift        # menu and notification text, icon states
   Sources/MountError.swift      # mount failures and retry policy
   Sources/BulkTransfer.swift    # Finder selection, direction, adb pull / push engine
@@ -118,6 +120,14 @@ tests/dmtest.swift          # headless harness (selftest and transfer engine)
 tests/smoke.sh              # emulator mount smoke test
 tool/ci.sh                  # local CI
 tool/make_dmg.sh            # builds the drag-to-Applications DMG
+tool/sign_app.sh            # Developer ID signing, inside-out (release CI)
+tool/notarize.sh            # notarytool submit + status check (release CI)
+tool/fetch_sparkle.sh       # pinned, checksum-checked Sparkle 2 download
+tool/make_appcast.sh        # writes the Sparkle appcast for a release
+tool/update_cask.sh         # writes the Homebrew cask for a release
+packaging/homebrew/         # Homebrew cask template (for sapardo10/homebrew-tap)
+app/sparkle-public-ed-key.txt  # Sparkle public EdDSA key (placeholder = no Sparkle)
+tool/*.entitlements         # adbfs and app entitlements
 tool/make_icon.swift        # builds the app icon
 vendor/_adbfs-go-fallback/  # Plan B: Go adbfs (macFUSE only)
 docs/                       # user troubleshooting and this page
@@ -172,9 +182,53 @@ B=$(mktemp -d) && git show 636377f:vendor/adbfs-rootless/adbfs.cpp > $B/orig.cpp
   bundle an unverified `adb`. Local builds never download. A system `adb` is preferred
   at run time.
 - **Signing:** when all six secrets exist, the workflow signs with Developer ID and
-  notarizes the app and the DMG: `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`,
-  `APPLE_TEAM_ID`, `NOTARY_KEY_P8_BASE64`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID`. When
-  they are missing, the build is ad-hoc signed and the release notes say so.
+  notarizes the app and the DMG. When one is missing, the build is ad-hoc signed, the
+  release notes say so, and a partial set gives a workflow warning. Put every release
+  secret (these six and `SPARKLE_ED_PRIVATE_KEY`) in the GitHub Environment `release`,
+  not at repo level: `gh secret set <NAME> --env release`. That environment runs only for
+  `v*` tags and waits for the owner's approval on each run. The secrets:
+
+  | Secret | Holds |
+  |---|---|
+  | `MACOS_CERT_P12_BASE64` | "Developer ID Application" certificate and private key, exported as .p12, base64 |
+  | `MACOS_CERT_PASSWORD` | the export password of that .p12 |
+  | `APPLE_TEAM_ID` | the 10-character Apple team id; picks the identity from the .p12 |
+  | `NOTARY_KEY_P8_BASE64` | App Store Connect API key (.p8, role Developer or higher), base64 |
+  | `NOTARY_KEY_ID` | the key id of that API key |
+  | `NOTARY_ISSUER_ID` | the issuer id (UUID) of the App Store Connect team |
+
+  `tool/sign_app.sh` signs inside-out with hardened runtime and a secure timestamp:
+  Sparkle parts (when embedded), `adbfs` with `tool/adbfs.entitlements`
+  (`disable-library-validation`, because it loads the FUSE-T dylib from another team),
+  bundled `adb`, then the app with `tool/DroidMount.entitlements` (`apple-events`, for
+  the Finder selection). `tool/notarize.sh` submits with `notarytool`, fails unless the
+  status is Accepted, and prints the notary log. The workflow staples and checks the
+  app and the DMG with `stapler validate` and `spctl`.
+  Check the script locally with an ad-hoc identity: `tool/sign_app.sh <copy-of-app> -`.
+- **Auto-update (Sparkle 2, MIT):** on only in signed builds that also have the secret
+  `SPARKLE_ED_PRIVATE_KEY` (the Sparkle EdDSA private key, exported with
+  `generate_keys -x`) and a real public key in `app/sparkle-public-ed-key.txt` (the
+  placeholder `SPARKLE_PUBLIC_ED_KEY_NOT_SET` means off). Then:
+  - `app/build_app.sh` fetches Sparkle with `tool/fetch_sparkle.sh` (pinned version and
+    SHA-256, official GitHub release, cached in `build/cache/`), embeds
+    `Contents/Frameworks/Sparkle.framework` without its XPC services (the app is not
+    sandboxed), and sets `SUFeedURL`, `SUPublicEDKey` and `SUEnableAutomaticChecks`.
+    `DM_SPARKLE=0|1|auto` controls this (default `auto`: on when the key is set).
+  - The workflow signs the release zip with `sign_update` and `tool/make_appcast.sh`
+    writes `appcast.xml`, uploaded as a release asset.
+  - Feed: `https://github.com/sapardo10/DroidMount/releases/latest/download/appcast.xml`.
+    It always names the newest release and needs no GitHub Pages. If the newest release
+    has no `appcast.xml` (for example an unsigned release), checks fail until a signed
+    release exists.
+  - "Check for Updates…" uses Sparkle when it is present, else opens the release page
+    (`UpdateChecker`). The Sparkle code is in `AppUpdater.swift` behind `#if DM_SPARKLE`.
+- **Homebrew:** `packaging/homebrew/droidmount.rb` is the cask for the tap
+  `sapardo10/homebrew-tap` (`brew install --cask sapardo10/tap/droidmount`). It depends
+  on the official `fuse-t` cask. In signed builds the workflow runs
+  `tool/update_cask.sh` (version and zip sha256; drops `auto_updates` when the release
+  has no Sparkle) and uploads the result as the workflow artifact `homebrew-cask`.
+  Copy that file to `Casks/droidmount.rb` in the tap. The workflow never pushes to the
+  tap. Changes under `packaging/homebrew/` do not trigger a release.
 
 ## Plan B
 

@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths-ignore:
       - "**.md"
+      - "packaging/homebrew/**"
   workflow_dispatch:
 
 permissions:
@@ -17,13 +18,51 @@ permissions:
 jobs:
   build-and-release:
     runs-on: macos-latest
+    environment: release
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Read version
         id: version
         run: echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+
+      # Signed + notarized only when all six signing secrets exist. Otherwise the
+      # ad-hoc build is published and the release notes say "unsigned".
+      - name: Signing enabled?
+        id: signing
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          # Sparkle auto-update ships only in signed builds that can also sign the appcast.
+          if [ -n "$SPARKLE_ED_PRIVATE_KEY" ]; then SPARKLE_KEY=1; else SPARKLE_KEY=0; fi
+          MISSING=""
+          for n in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_TEAM_ID NOTARY_KEY_P8_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            [ -n "${!n}" ] || MISSING="$MISSING $n"
+          done
+          if [ -z "$MISSING" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            if [ "$SPARKLE_KEY" = 1 ]; then
+              echo "sparkle=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "sparkle=false" >> "$GITHUB_OUTPUT"
+              echo "SPARKLE_ED_PRIVATE_KEY missing: no Sparkle auto-update in this build."
+            fi
+          else
+            echo "sparkle=false" >> "$GITHUB_OUTPUT"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            if [ "$MISSING" != " MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_TEAM_ID NOTARY_KEY_P8_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID" ]; then
+              echo "::warning::Some signing secrets are set but these are missing:$MISSING. Publishing an unsigned build."
+            else
+              echo "Signing secrets missing: keeping the ad-hoc signed build."
+            fi
+          fi
 
       - name: Install build dependencies
         run: |
@@ -38,8 +77,12 @@ jobs:
       # DM-11: bundle Google platform-tools adb. Official URL only, pinned version
       # and SHA-256. PINNED_SHA256 must be set by the owner (Google publishes no
       # checksum; compute it once from the official zip). Empty/mismatch fails.
+      # This is the final app build. Sparkle (auto-update) is embedded only when
+      # sparkle=true AND app/sparkle-public-ed-key.txt holds a real public key
+      # (DM_SPARKLE=auto in app/build_app.sh); otherwise DM_SPARKLE=0.
       - name: Bundle adb (platform-tools, pinned)
         env:
+          DM_SPARKLE: ${{ steps.signing.outputs.sparkle == 'true' && 'auto' || '0' }}
           PT_VERSION: "37.0.3"
           PINNED_SHA256: "df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6"   # SHA-256 of platform-tools_r37.0.3-darwin.zip, computed 2026-12-01 from the official URL
         run: |
@@ -52,29 +95,12 @@ jobs:
           test -x build/DroidMount.app/Contents/Resources/adb
           test -f build/DroidMount.app/Contents/Resources/NOTICE-adb.txt
 
-      - name: Signing enabled?
-        id: signing
-        env:
-          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
-          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
-        run: |
-          if [ -n "$MACOS_CERT_P12_BASE64" ] && [ -n "$MACOS_CERT_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ] \
-             && [ -n "$NOTARY_KEY_P8_BASE64" ] && [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER_ID" ]; then
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "Signing secrets missing: keeping the ad-hoc signed build."
-          fi
-
       - name: Import Developer ID certificate
         if: steps.signing.outputs.signed == 'true'
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           KC="$RUNNER_TEMP/droidmount.keychain-db"
           KCPASS="$(uuidgen)"
@@ -89,26 +115,18 @@ jobs:
           security list-keychains -d user -s "$KC" $EXISTING
           rm -f "$RUNNER_TEMP/cert.p12"
           echo "KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          # The Developer ID Application identity of APPLE_TEAM_ID, by SHA-1 hash.
+          IDENTITY="$(security find-identity -v -p codesigning "$KC" \
+            | awk -v t="($APPLE_TEAM_ID)" 'index($0, "\"Developer ID Application:") && index($0, t) {print $2; exit}')"
+          [ -n "$IDENTITY" ] || { echo "No Developer ID Application identity for team APPLE_TEAM_ID in the certificate"; exit 1; }
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
+      # Inside-out, hardened runtime, secure timestamp (see tool/sign_app.sh):
+      # Sparkle parts (if embedded), adbfs (+ disable-library-validation for the
+      # FUSE-T dylib), bundled adb, then the app (+ apple-events for Finder).
       - name: Sign app (Developer ID, hardened runtime)
         if: steps.signing.outputs.signed == 'true'
-        run: |
-          APP=build/DroidMount.app
-          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
-          [ -n "$IDENTITY" ] || { echo "No Developer ID Application identity in the certificate"; exit 1; }
-          ENT=tool/DroidMount.entitlements
-          # Inside-out: the daemon first, then the bundle. Both carry the entitlement
-          # (adbfs loads the FUSE-T dylib, signed by another team).
-          codesign --force --timestamp --options runtime --entitlements "$ENT" \
-            --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP/Contents/Resources/adbfs"
-          # Bundled adb (Google binary, re-signed with our identity, no entitlements needed).
-          if [ -f "$APP/Contents/Resources/adb" ]; then
-            codesign --force --timestamp --options runtime \
-              --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP/Contents/Resources/adb"
-          fi
-          codesign --force --timestamp --options runtime --entitlements "$ENT" \
-            --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP"
-          codesign --verify --deep --strict --verbose=2 "$APP"
+        run: tool/sign_app.sh build/DroidMount.app "$SIGN_IDENTITY" "$KEYCHAIN"
 
       - name: Notarize and staple app
         if: steps.signing.outputs.signed == 'true'
@@ -119,10 +137,10 @@ jobs:
         run: |
           echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
           ditto -c -k --keepParent build/DroidMount.app "$RUNNER_TEMP/notarize.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
-            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+          NOTARY_KEY="$RUNNER_TEMP/notary.p8" tool/notarize.sh "$RUNNER_TEMP/notarize.zip"
           xcrun stapler staple build/DroidMount.app
           xcrun stapler validate build/DroidMount.app
+          spctl --assess --type execute -vv build/DroidMount.app
 
       - name: Build DMG and zip
         run: |
@@ -130,28 +148,67 @@ jobs:
           tool/make_dmg.sh build/DroidMount.app "DroidMount-v$V.dmg"
           ditto -c -k --sequesterRsrc --keepParent build/DroidMount.app "DroidMount-v$V.zip"
 
-      - name: Notarize and staple DMG
+      # Signs the release zip with the Sparkle EdDSA private key and writes appcast.xml.
+      # The app reads https://github.com/sapardo10/DroidMount/releases/latest/download/appcast.xml
+      - name: Sparkle appcast
+        if: steps.signing.outputs.sparkle == 'true'
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          if [ ! -d build/DroidMount.app/Contents/Frameworks/Sparkle.framework ]; then
+            echo "::warning::SPARKLE_ED_PRIVATE_KEY is set but app/sparkle-public-ed-key.txt has no public key: no Sparkle, no appcast."
+            exit 0
+          fi
+          SPDIR="$(tool/fetch_sparkle.sh)"
+          SIG="$(printf '%s\n' "$SPARKLE_ED_PRIVATE_KEY" | "$SPDIR/bin/sign_update" --ed-key-file - "DroidMount-v$V.zip")"
+          tool/make_appcast.sh "$V" "$SIG" appcast.xml
+          cat appcast.xml
+
+      - name: Sign, notarize and staple DMG
         if: steps.signing.outputs.signed == 'true'
         env:
-          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
           V="${{ steps.version.outputs.version }}"
-          xcrun notarytool submit "DroidMount-v$V.dmg" \
-            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+          codesign --force --timestamp --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN" "DroidMount-v$V.dmg"
+          NOTARY_KEY="$RUNNER_TEMP/notary.p8" tool/notarize.sh "DroidMount-v$V.dmg"
           xcrun stapler staple "DroidMount-v$V.dmg"
+          xcrun stapler validate "DroidMount-v$V.dmg"
+          spctl --assess --type open --context context:primary-signature -vv "DroidMount-v$V.dmg"
+
+      # Homebrew cask with this release's version and zip sha256, as a workflow
+      # artifact only (no push to the tap). Copy it to sapardo10/homebrew-tap by hand.
+      - name: Homebrew cask (artifact)
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          mkdir -p cask-out
+          if [ -f appcast.xml ]; then
+            tool/update_cask.sh "$V" "DroidMount-v$V.zip" cask-out/droidmount.rb
+          else
+            tool/update_cask.sh "$V" "DroidMount-v$V.zip" cask-out/droidmount.rb --no-auto-updates
+          fi
+
+      - name: Upload Homebrew cask
+        if: steps.signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: homebrew-cask
+          path: cask-out/droidmount.rb
 
       - name: Remove signing material
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notarize.zip"
           [ -z "${KEYCHAIN:-}" ] || security delete-keychain "$KEYCHAIN" || true
 
       - name: Write release notes
         env:
           SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
+          [ -f appcast.xml ] && AUTOUPDATE=true || AUTOUPDATE=false
           {
             echo "## Install"
             echo
@@ -165,6 +222,10 @@ jobs:
               echo
               echo "This build is signed with a Developer ID and notarized by Apple. Open it normally."
               echo "DroidMount may ask to control Finder the first time you send files: click OK."
+              if [ "$AUTOUPDATE" = "true" ]; then
+                echo
+                echo "DroidMount checks for updates once a day and can install them for you (menu: **Check for Updates…**)."
+              fi
             else
               echo "## First launch (unsigned build)"
               echo
@@ -179,8 +240,10 @@ jobs:
             fi
           } > release-notes.md
 
+      # appcast.xml exists only when the Sparkle appcast step ran; a missing file is
+      # skipped (fail_on_unmatched_files defaults to false).
       - name: Create/update GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: DroidMount v${{ steps.version.outputs.version }}
@@ -188,3 +251,4 @@ jobs:
           files: |
             DroidMount-v${{ steps.version.outputs.version }}.dmg
             DroidMount-v${{ steps.version.outputs.version }}.zip
+            appcast.xml

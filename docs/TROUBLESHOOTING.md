@@ -123,6 +123,20 @@ in the menu.
 
 Check that your Mac is connected to the internet, then try again.
 
+In builds with automatic updates, Sparkle shows its own message. If it says the update
+feed cannot be loaded, the newest release may not support automatic updates yet.
+Download the newest version from the releases page.
+
+## After an update, DroidMount does not open at login or macOS asks for permissions again
+
+Versions after 1.2.0 use a new app id. Your settings move over automatically, but
+macOS treats DroidMount as a new app:
+
+1. Click the phone icon, then **Settings…**. Turn on **Open DroidMount when I log in** again.
+2. Allow notifications and Finder control again when macOS asks.
+3. If an old DroidMount entry stays in **System Settings → General → Login Items**,
+   turn it off there.
+
 ## Still stuck
 
 Open **Show Log**, send the log file with a short note about what you did, and report

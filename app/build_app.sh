@@ -48,9 +48,41 @@ else
   echo "WARNING: no adb found to bundle; the app will need a system adb." >&2
 fi
 
+# Sparkle 2 auto-update. DM_SPARKLE=auto (default): on only when a public EdDSA key is
+# set (env SPARKLE_PUBLIC_ED_KEY, else app/sparkle-public-ed-key.txt). DM_SPARKLE=1: key
+# required. DM_SPARKLE=0: off. Off means no framework, no SU* keys, and "Check for
+# Updates…" opens the release page instead (UpdateChecker).
+FEED_URL="https://github.com/sapardo10/DroidMount/releases/latest/download/appcast.xml"
+ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-$(tr -d '[:space:]' < "$APPDIR/sparkle-public-ed-key.txt" 2>/dev/null || true)}"
+key_ok() { [ "$(printf '%s' "$ED_KEY" | base64 -D 2>/dev/null | wc -c | tr -d ' ')" = 32 ]; }
+SPARKLE=0
+case "${DM_SPARKLE:-auto}" in
+  0) ;;
+  auto) if key_ok; then SPARKLE=1; else echo "Sparkle: off (no public EdDSA key in app/sparkle-public-ed-key.txt)."; fi ;;
+  1) key_ok || { echo "ERROR: DM_SPARKLE=1 needs a 32-byte base64 public EdDSA key." >&2; exit 1; }; SPARKLE=1 ;;
+  *) echo "ERROR: DM_SPARKLE must be 0, 1 or auto." >&2; exit 1 ;;
+esac
+SPARKLE_FLAGS=()
+if [ "$SPARKLE" = 1 ]; then
+  SPDIR="$("$ROOT/tool/fetch_sparkle.sh")"
+  FW="$APP/Contents/Frameworks/Sparkle.framework"
+  mkdir -p "$APP/Contents/Frameworks"
+  ditto "$SPDIR/Sparkle.framework" "$FW"
+  # Not sandboxed: the XPC services are not needed (Sparkle docs, "Removing XPC Services").
+  rm -rf "$FW/Versions/B/XPCServices" "$FW/XPCServices"
+  [ -f "$SPDIR/LICENSE" ] && cp "$SPDIR/LICENSE" "$APP/Contents/Resources/NOTICE-Sparkle.txt"
+  PB=/usr/libexec/PlistBuddy; PL="$APP/Contents/Info.plist"
+  $PB -c "Add :SUFeedURL string $FEED_URL" "$PL"
+  $PB -c "Add :SUPublicEDKey string $ED_KEY" "$PL"
+  $PB -c "Add :SUEnableAutomaticChecks bool true" "$PL"
+  SPARKLE_FLAGS=(-D DM_SPARKLE -F "$SPDIR" -framework Sparkle -Xlinker -rpath -Xlinker @loader_path/../Frameworks)
+  echo "Sparkle: on (feed $FEED_URL)"
+fi
+
 echo "Compiling Swift sources…"
 swiftc -O \
   -framework AppKit \
+  ${SPARKLE_FLAGS[@]+"${SPARKLE_FLAGS[@]}"} \
   -o "$APP/Contents/MacOS/DroidMount" \
   "$APPDIR/Sources/"*.swift
 

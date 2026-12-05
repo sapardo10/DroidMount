@@ -1,16 +1,11 @@
 name: Release
 
-# Builds DroidMount.app on every push to main and publishes it as a downloadable
-# GitHub Release. The release version comes from the VERSION file — bump that file
-# in a commit when you want a new numbered release; pushes with an unchanged
-# VERSION just update the existing release's asset.
+# Builds DroidMount.app when a v* tag is pushed and publishes it as a GitHub Release.
+# To release: bump VERSION on main, then push the tag v<VERSION>. The tag must match
+# VERSION. Only v* tags may deploy to the protected 'release' environment.
 on:
   push:
-    branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "packaging/homebrew/**"
-  workflow_dispatch:
+    tags: ["v*"]
 
 permissions:
   contents: write
@@ -25,7 +20,13 @@ jobs:
 
       - name: Read version
         id: version
-        run: echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+        run: |
+          V="$(cat VERSION)"
+          if [ "$GITHUB_REF_NAME" != "v$V" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match VERSION ($V). Tag v$V instead."
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
 
       # Signed + notarized only when all six signing secrets exist. Otherwise the
       # ad-hoc build is published and the release notes say "unsigned".

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 - New: automatic updates with Sparkle in signed releases. DroidMount checks once a day and "Check for Updates…" can download, install and relaunch. Builds without Sparkle keep the old check, which opens the download page.
 - Release: signing is ready for Developer ID. The daemon and the app now have separate entitlements, the DMG is signed too, and a rejected notarization fails the release with Apple's log.
 - Change: the bundle id is now `com.iziapps.droidmount` (was `com.local.droidmount`). On first launch DroidMount copies your old settings (auto-mount, Show in Finder, blocked phones, last phone, setup done) to the new id.

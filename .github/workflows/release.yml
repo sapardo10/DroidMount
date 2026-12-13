@@ -32,7 +32,8 @@ jobs:
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
 
-      # Signed + notarized only when all six signing secrets exist. Otherwise the
+      # Signed + notarized only when all six signing secrets exist. If only some exist,
+      # the release fails. If none exist, the
       # ad-hoc build is published and the release notes say "unsigned".
       - name: Signing enabled?
         id: signing

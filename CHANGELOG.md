@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.3.1
+- Release: the release workflow now checks the version format, stops when only some signing secrets are set, and limits the signing key to codesign. No app changes.
+
 ## 1.3.0
 - New: automatic updates with Sparkle in signed releases. DroidMount checks once a day and "Check for Updates…" can download, install and relaunch. Builds without Sparkle keep the old check, which opens the download page.
 - Release: signing is ready for Developer ID. The daemon and the app now have separate entitlements, the DMG is signed too, and a rejected notarization fails the release with Apple's log.

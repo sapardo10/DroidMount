@@ -22,6 +22,10 @@ jobs:
         id: version
         run: |
           V="$(cat VERSION)"
+          if ! printf '%s' "$V" | grep -Eq '^[0-9]+(\.[0-9]+)*$'; then
+            echo "::error::VERSION '$V' is not a plain dotted number."
+            exit 1
+          fi
           if [ "$GITHUB_REF_NAME" != "v$V" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match VERSION ($V). Tag v$V instead."
             exit 1
@@ -59,7 +63,8 @@ jobs:
             echo "sparkle=false" >> "$GITHUB_OUTPUT"
             echo "signed=false" >> "$GITHUB_OUTPUT"
             if [ "$MISSING" != " MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_TEAM_ID NOTARY_KEY_P8_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID" ]; then
-              echo "::warning::Some signing secrets are set but these are missing:$MISSING. Publishing an unsigned build."
+              echo "::error::Some signing secrets are set but these are missing:$MISSING. Set all six or none."
+              exit 1
             else
               echo "Signing secrets missing: keeping the ad-hoc signed build."
             fi
@@ -109,7 +114,7 @@ jobs:
           security create-keychain -p "$KCPASS" "$KC"
           security set-keychain-settings -lut 3600 "$KC"
           security unlock-keychain -p "$KCPASS" "$KC"
-          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -t cert -f pkcs12 -k "$KC"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPASS" "$KC" >/dev/null
           EXISTING="$(security list-keychains -d user | tr -d '"')"
           # shellcheck disable=SC2086

@@ -18,7 +18,7 @@ Shared model: `~/.claude/team-kit/README.md` and `LEARNINGS.md`. This file holds
 - Command: `tool/ci.sh` on the committed head (added by this team: no CI script existed). It runs `./build.sh`, `./app/build_app.sh` and compiles the `tests/dmtest.swift` harness: the same build steps as `.github/workflows/release.yml`. There are no unit tests; behaviour is proven by the device check above (QA role). Needs FUSE-T and pkg-config installed.
 
 ## Merge and release
-- Merge path today: direct commits on `main` (no PRs in history). Default: local squash-merge into `main` + push `main`, after Local CI PASS + Reviewer GO (+ QA GO on daemon/transfer changes) on one SHA.
+- Merge path today: direct commits on `main` (no PRs in history). Default: local squash-merge into `main` + push `main`, after Local CI PASS (+ Reviewer GO on risky changes, + QA GO on daemon/transfer changes) on one SHA.
 - Releases run only on a pushed `v*` tag that matches `VERSION` (`.github/workflows/release.yml`, protected `release` environment: v* tags only, owner approves each run in GitHub). Pushes to `main` publish nothing. A new release = bump `VERSION` + `CHANGELOG.md` on `main`, then push tag `v<VERSION>`.
 
 ## Devices
